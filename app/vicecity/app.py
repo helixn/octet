@@ -269,6 +269,32 @@ def run_gui() -> None:
     ctk.CTkLabel(bal_card, image=qr_img, text="").pack(side="right", padx=20,
                                                        pady=10)
 
+    node_proc = {"p": None}
+
+    def ensure_node() -> bool:
+        """Auto-start vicd if unreachable. Returns True when ready."""
+        try:
+            gm.http_json(node_url.get() + "/api/info", timeout=3)
+            return True
+        except Exception:
+            pass
+        # try starting it
+        exe = Path(__file__).resolve().parents[2] / "node" / "target" / "release" / "vicd.exe"
+        if not exe.exists():
+            return False
+        node_state["p"] = subprocess.Popen(
+            [str(exe), "--datadir", str(APPDATA_DIR / "node"),
+             "--rpc-port", "9332", "--p2p-port", "9333"],
+            creationflags=subprocess.CREATE_NO_WINDOW)
+        for _ in range(20):
+            time.sleep(0.5)
+            try:
+                gm.http_json(node_url.get() + "/api/info", timeout=3)
+                return True
+            except Exception:
+                continue
+        return False
+
     def refresh_balance():
         try:
             commit = wallet_commit()
@@ -629,20 +655,24 @@ def run_gui() -> None:
         return commit, rho.hex(), r.hex()
 
     def shield():
-        btn_shield.configure(state="disabled", text="⏳ экранирование…")
+        btn_shield.configure(state="disabled", text="⏳ …")
         btn_unshield.configure(state="disabled")
-        priv_info.configure(text="создаю ноту…", text_color=CYAN)
+        priv_info.configure(text="проверяю ноду…", text_color=CYAN)
         try:
+            if not ensure_node():
+                priv_info.configure(text="✗ нода не запустилась — запусти на "
+                                         "вкладке 🌐 Нода", text_color=RED)
+                return
+            _update_priv_max()
             _shield_inner()
         finally:
             btn_shield.configure(state="normal", text="🔒 Экранировать")
             btn_unshield.configure(state="normal")
 
     def _shield_inner():
-        amount = int(float(send_amount_var.get()))
+        amount = int(float(priv_amount_var.get()))
         if amount <= 0:
-            priv_info.configure(text="✗ задай сумму слайдером «Отправить»",
-                                text_color=RED)
+            priv_info.configure(text="✗ задай сумму слайдером", text_color=RED)
             return
         try:
             all_utxos = gm.http_json(node_url.get() + "/api/utxos?commit="
@@ -689,10 +719,14 @@ def run_gui() -> None:
                                 text_color=RED)
 
     def unshield():
-        btn_unshield.configure(state="disabled", text="⏳ раскрытие…")
+        btn_unshield.configure(state="disabled", text="⏳ …")
         btn_shield.configure(state="disabled")
-        priv_info.configure(text="ищу ноту в дереве…", text_color=CYAN)
+        priv_info.configure(text="проверяю ноду…", text_color=CYAN)
         try:
+            if not ensure_node():
+                priv_info.configure(text="✗ нода не запустилась — запусти на "
+                                         "вкладке 🌐 Нода", text_color=RED)
+                return
             _unshield_inner()
         finally:
             btn_unshield.configure(state="normal", text="🔓 Раскрыть")
@@ -755,6 +789,23 @@ def run_gui() -> None:
         except Exception as e:
             priv_info.configure(text=f"✗ {e.__class__.__name__}: {e}",
                                 text_color=RED)
+
+    priv_amount_row, priv_amount_var, _ = slider_row(
+        priv_card, "Сумма ноты, VC:", 0, 1, 0, width=220)
+    priv_amount_row.pack(fill="x", padx=20, pady=4)
+
+    def _update_priv_max():
+        try:
+            bal = gm.http_json(node_url.get() + "/api/balance?commit="
+                               + commit_hex, timeout=3)["balance"]
+            for wdg in priv_amount_row.pack_slaves():
+                if isinstance(wdg, ctk.CTkSlider):
+                    wdg.configure(to=max(1, bal),
+                                  number_of_steps=max(1, bal))
+                    wdg.set(min(bal, 10_000_000))
+            priv_amount_var.set(str(min(bal, 10_000_000)))
+        except Exception:
+            pass
 
     priv_row = ctk.CTkFrame(priv_card, fg_color="transparent")
     priv_row.pack(pady=(4, 6))
