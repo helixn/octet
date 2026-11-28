@@ -279,8 +279,13 @@ def run_gui() -> None:
         except Exception:
             pass
         # try starting it
-        exe = Path(__file__).resolve().parents[2] / "node" / "target" / "release" / "vicd.exe"
+        if getattr(sys, "frozen", False):
+            exe = Path(sys.executable).resolve().parent / "vicd.exe"
+        else:
+            exe = Path(__file__).resolve().parents[2] / "node" / "target" / "release" / "vicd.exe"
         if not exe.exists():
+            priv_info.configure(text="✗ vicd.exe не найден рядом с кошельком",
+                                text_color=RED)
             return False
         node_state["p"] = subprocess.Popen(
             [str(exe), "--datadir", str(APPDATA_DIR / "node"),
@@ -1346,6 +1351,7 @@ def run_gui() -> None:
 
     show("💰  Кошелёк")
     root.after(300, refresh_balance)
+    root.after(500, _update_priv_max)
     refresh_pool_stats()
     root.mainloop()
 
