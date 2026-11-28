@@ -724,18 +724,11 @@ def run_gui() -> None:
                                 text_color=RED)
 
     def unshield():
-        btn_unshield.configure(state="disabled", text="⏳ …")
-        btn_shield.configure(state="disabled")
-        priv_info.configure(text="проверяю ноду…", text_color=CYAN)
-        try:
-            if not ensure_node():
-                priv_info.configure(text="✗ нода не запустилась — запусти на "
-                                         "вкладке 🌐 Нода", text_color=RED)
-                return
-            _unshield_inner()
-        finally:
-            btn_unshield.configure(state="normal", text="🔓 Раскрыть")
-            btn_shield.configure(state="normal")
+        if not ensure_node():
+            priv_info.configure(text="✗ нода не запустилась — запусти на "
+                                     "вкладке 🌐 Нода", text_color=RED)
+            return
+        _unshield_inner()
 
     def _unshield_inner():
         notes = wallet_core.unspent_notes()
@@ -796,7 +789,7 @@ def run_gui() -> None:
                                 text_color=RED)
 
     priv_amount_row, priv_amount_var, _ = slider_row(
-        priv_card, "Сумма ноты, VC:", 0, 1, 0, width=220)
+        priv_card, "Сумма, VC:", 0, 1, 0, width=220)
     priv_amount_row.pack(fill="x", padx=20, pady=4)
 
     def _update_priv_max():
@@ -814,20 +807,46 @@ def run_gui() -> None:
 
     priv_row = ctk.CTkFrame(priv_card, fg_color="transparent")
     priv_row.pack(pady=(4, 6))
+    priv_mode = {"mode": None}
+
+    def _set_active(mode):
+        priv_mode["mode"] = mode
+        WHITE_BG = "#ffffff"
+        BLACK_BG = "#111111"
+        if mode == "shield":
+            btn_shield.configure(fg_color=WHITE_BG, text_color="#0b0a18",
+                                 font=("Segoe UI", 14, "bold"))
+            btn_unshield.configure(fg_color=BLACK_BG, text_color=DIM,
+                                   font=("Segoe UI", 14))
+        else:
+            btn_unshield.configure(fg_color=WHITE_BG, text_color="#0b0a18",
+                                   font=("Segoe UI", 14, "bold"))
+            btn_shield.configure(fg_color=BLACK_BG, text_color=DIM,
+                                 font=("Segoe UI", 14))
+
+    def _run_priv():
+        if priv_mode["mode"] == "shield":
+            priv_info.configure(text="🔒 экранирую…", text_color=CYAN)
+            _shield_inner()
+        elif priv_mode["mode"] == "unshield":
+            priv_info.configure(text="🔓 раскрываю…", text_color=CYAN)
+            _unshield_inner()
+
     btn_shield = ctk.CTkButton(priv_row, text="🔒 Экранировать",
-                               command=lambda: shield(),
-                               fg_color=CYAN, hover_color="#00b0cc",
-                               text_color="#0b0a18", height=38, width=180)
+                               command=lambda: (_set_active("shield"),
+                                                _run_priv()),
+                               fg_color="#111111", text_color=DIM,
+                               height=40, width=170, corner_radius=8)
     btn_shield.pack(side="left", padx=6)
     btn_unshield = ctk.CTkButton(priv_row, text="🔓 Раскрыть",
-                                 command=lambda: unshield(),
-                                 fg_color=PANEL2, hover_color=PANEL,
-                                 height=38, width=160,
-                                 border_width=1, border_color=BORDER)
+                                 command=lambda: (_set_active("unshield"),
+                                                  _run_priv()),
+                                 fg_color="#111111", text_color=DIM,
+                                 height=40, width=170, corner_radius=8)
     btn_unshield.pack(side="left", padx=6)
-    priv_info = ctk.CTkLabel(priv_card, text="", text_color=GOLD,
-                             font=("Consolas", 12), wraplength=900,
-                             justify="left")
+    priv_info = ctk.CTkLabel(priv_card, text="Нажми кнопку — белая = режим выбран",
+                             text_color=DIM, font=("Consolas", 11),
+                             wraplength=900, justify="left")
     priv_info.pack(anchor="w", padx=20, pady=(0, 6))
     ctk.CTkLabel(priv_card, text="Сумма экранирования = слайдер «Отправить». "
                                  "Ноты (rho/r) хранятся только в твоём "
