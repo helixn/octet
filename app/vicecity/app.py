@@ -833,6 +833,20 @@ def run_gui() -> None:
                                             width=220)
     port_row.pack(fill="x", padx=20, pady=4)
 
+    # pool commission: percent of each found block's subsidy, accumulated
+    # (integer amounts) and collected via the coinbase split at >= 1 VC
+    fee_row, fee_pct_var, _ = slider_row(
+        pool_card, "Комиссия пула, % от блока:", 0, 50,
+        int(settings.get("pool_fee_percent_x10", 1)),  # 0.1% * 10
+        fmt=lambda v: f"{v / 10:.1f}%", width=220)
+    fee_row.pack(fill="x", padx=20, pady=4)
+    ctk.CTkLabel(pool_card, text="Commit пула (куда идёт комиссия):",
+                 text_color=DIM).pack(anchor="w", padx=20, pady=(4, 0))
+    pool_fee_commit = ctk.StringVar(value=wallet_commit())
+    ctk.CTkEntry(pool_card, textvariable=pool_fee_commit, width=660,
+                 font=("Consolas", 12), fg_color=PANEL2,
+                 border_color=BORDER).pack(anchor="w", padx=20, pady=4)
+
     pool_state = {"srv": None}
     pool_stats = ctk.CTkLabel(pool_card, text="пул не запущен",
                               text_color=DIM, font=("Consolas", 12))
@@ -855,9 +869,14 @@ def run_gui() -> None:
                      f"{specs['threads']} потоков ниже порога",
                 text_color=RED)
             return
-        srv = pool_mod.PoolServer(node_url.get().replace(":9332", ":9332"),
+        fee_pct = float(fee_pct_var.get().replace("%", "")) / 10.0
+        settings["pool_fee_percent_x10"] = int(fee_pct * 10)
+        theme_mod.save_settings(settings)
+        srv = pool_mod.PoolServer(node_url.get(),
                                   pool_name_var.get().strip(),
-                                  settings["pool_port"])
+                                  settings["pool_port"],
+                                  fee_commit=pool_fee_commit.get().strip(),
+                                  fee_percent=fee_pct)
         try:
             srv.start()
         except OSError as e:
@@ -885,7 +904,10 @@ def run_gui() -> None:
                 pool_stats.configure(
                     text=f"● майнеры: {s['miners']} · шары: "
                          f"{sum(s['shares'].values())} · блоки: "
-                         f"{s['blocks_found']}", text_color=GREEN)
+                         f"{s['blocks_found']} · комиссия пула: "
+                         f"{s['fee_paid_total_vc']} VC "
+                         f"(в накоплении {s['fee_debt_vc']})",
+                    text_color=GREEN)
             except Exception:
                 pass
         root.after(3000, refresh_pool_stats)

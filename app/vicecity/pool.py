@@ -35,17 +35,45 @@ def hardware_gate(specs: dict, min_ram_gb: int, min_threads: int) -> dict:
 
 
 class PoolState:
-    def __init__(self, node_url: str, pool_name: str):
+    """Fee model: the pool charges fee_percent of each found block's subsidy.
+    Amounts are integers (whole VC), so 0.1% of a 10 VC block (0.01 VC)
+    ACCUMULATES in fee_debt and is collected via the next coinbase split
+    once it reaches >= 1 VC — paid to fee_commit (the pool operator)."""
+
+    def __init__(self, node_url: str, pool_name: str,
+                 fee_commit: str = "", fee_percent: float = 0.1):
         self.node_url = node_url
         self.pool_name = pool_name
+        self.fee_commit = fee_commit
+        self.fee_percent = fee_percent
+        self.fee_debt = 0.0            # fractional VC, accumulates
+        self.fee_paid_total = 0        # whole VC collected so far
         self.lock = threading.Lock()
-        self.shares: dict[str, int] = {}      # miner_name -> accepted shares
+        self.shares: dict[str, int] = {}
         self.stales: dict[str, int] = {}
-        self.blocks: list[str] = []           # accepted block ids
+        self.blocks: list[str] = []
         self.started = time.time()
 
     def fetch_job(self, commit: str) -> dict:
-        job = _get(f"{self.node_url}/api/minejob?commit={commit}")
+        with self.lock:
+            fee_amount = 0
+            fee_commit = None
+            if self.fee_commit and self.fee_debt >= 1.0:
+                fee_amount = int(self.fee_debt)
+                fee_commit = self.fee_commit
+        url = (f"{self.node_url}/api/minejob?commit={commit}"
+               + (f"&fee_commit={fee_commit}&fee_amount={fee_amount}"
+                  if fee_commit else ""))
+        job = _get(url)
+        with self.lock:
+            if fee_amount:
+                self.fee_debt -= fee_amount
+                self.fee_paid_total += fee_amount
+        subsidy = job.get("subsidy", 0)
+        with self.lock:
+            # accumulate the fee for THIS block (found or abandoned — the
+            # job was served with the split, so debt tracks it either way)
+            self.fee_debt += subsidy * self.fee_percent / 100.0
         job["pool"] = self.pool_name
         return job
 
@@ -53,6 +81,8 @@ class PoolState:
         miner = payload.get("miner", "anonymous")
         with self.lock:
             self.shares[miner] = self.shares.get(miner, 0) + 1
+        # NOTE: no lock during the upstream call — a held lock would hang
+        # /api/stats for the whole upstream timeout
         try:
             res = _post(f"{self.node_url}/api/submit", {
                 "job_id": payload["job_id"],
@@ -66,7 +96,8 @@ class PoolState:
         if "accepted" in res:
             with self.lock:
                 self.blocks.append(res["accepted"])
-            res["pool"] = self.pool_name
+        res["pool"] = self.pool_name
+        with self.lock:
             res["shares"] = dict(self.shares)
         return res
 
@@ -80,6 +111,10 @@ class PoolState:
                 "stales": dict(self.stales),
                 "blocks_found": len(self.blocks),
                 "last_block": self.blocks[-1] if self.blocks else None,
+                "fee_percent": self.fee_percent,
+                "fee_debt_vc": round(self.fee_debt, 4),
+                "fee_paid_total_vc": self.fee_paid_total,
+                "fee_commit": self.fee_commit,
             }
 
 
@@ -117,8 +152,7 @@ def make_handler(state: PoolState):
                     self._json(502, {"error": f"node unreachable: "
                                             f"{e.__class__.__name__}"})
             elif self.path.startswith("/api/stats"):
-                with state.lock:
-                    self._json(200, state.stats())
+                self._json(200, state.stats())  # stats() locks internally
             elif self.path.startswith("/api/ping"):
                 self._json(200, {"pool": state.pool_name, "status": "ok"})
             else:
@@ -146,8 +180,9 @@ def make_handler(state: PoolState):
 class PoolServer:
     """Runs the HTTP pool in a daemon thread; HTTPServer bound synchronously."""
 
-    def __init__(self, node_url: str, pool_name: str, port: int):
-        self.state = PoolState(node_url, pool_name)
+    def __init__(self, node_url: str, pool_name: str, port: int,
+                 fee_commit: str = "", fee_percent: float = 0.1):
+        self.state = PoolState(node_url, pool_name, fee_commit, fee_percent)
         self.port = port
         self.httpd = None
 

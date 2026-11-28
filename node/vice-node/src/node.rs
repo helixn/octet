@@ -337,8 +337,30 @@ impl NodeState {
 
     /// 2d+: minejob — pin the current template behind a job id so the miner
     /// can submit a solution for exactly the block it worked on.
-    pub fn minejob(&mut self, coinbase_commit: &str) -> serde_json::Value {
-        let block = self.template(coinbase_commit);
+    /// Pool fee (optional): the coinbase splits the subsidy between the
+    /// miner commit and the pool fee commit — conservation is enforced by
+    /// the existing rule (coinbase outputs sum == subsidy).
+    pub fn minejob(&mut self, coinbase_commit: &str,
+                   fee_commit: Option<&str>, fee_amount: u64) -> serde_json::Value {
+        let mut block = self.template(coinbase_commit);
+        // fee split FIRST — pow_header/merkle must reflect the final coinbase
+        let subsidy = vice_core::params::subsidy_at(&self.params,
+                                                    block.header.height);
+        if let (Some(fc), true) = (fee_commit,
+                                   fee_amount > 0 && fee_amount < subsidy) {
+            if let Some(miner_out) = block.txs[0].outputs.first_mut() {
+                miner_out.amount = subsidy - fee_amount;
+            }
+            block.txs[0].outputs.push(vice_core::tx::TxOut {
+                commit: fc.to_string(),
+                amount: fee_amount,
+                note_commit: None,
+            });
+            let txids: Vec<[u8; 32]> =
+                block.txs.iter().map(|t| t.txid()).collect();
+            block.header.merkle_root =
+                hex::encode(vice_core::tx::merkle_root(&txids));
+        }
         let pow_header_hex = hex::encode(block.pow_header());
         let job_digest = vice_core::addr::blake2b_256(
             &serde_json::to_vec(&block).expect("serialize"));
@@ -356,6 +378,7 @@ impl NodeState {
             "pow_header": pow_header_hex,
             "seed_block": seed_block,
             "target": target,
+            "subsidy": subsidy,
         })
     }
 
@@ -749,7 +772,12 @@ fn route(method: &str, url: &str, body: &str, st: &mut NodeState)
         },
         ("GET", "/api/minejob") => {
             let commit = q("commit").unwrap_or_else(|| st.miner_commit.clone());
-            (200, st.minejob(&commit).to_string())
+            let fee_commit = q("fee_commit");
+            let fee_amount = q("fee_amount")
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            (200, st.minejob(&commit, fee_commit.as_deref(), fee_amount)
+                .to_string())
         }
         ("POST", "/api/submit") => {
             match serde_json::from_str::<serde_json::Value>(body) {
