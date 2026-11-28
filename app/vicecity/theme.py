@@ -20,11 +20,11 @@ COVERS_DIR = CONFIG_DIR / "covers"
 PRESETS = {
     "vice": {
         "title": "Vice City (GTA6)",
-        "accent": "#ff2d78", "accent2": "#00d9ff", "gold": "#ff9e42",
-        "bg": "#0a0118", "panel": "#1a0b2e", "panel2": "#221040",
-        "border": "#3d1a5c", "dim": "#c4a6d8", "green": "#4ade80",
-        "red": "#f87171",
-        "cover": "builtin:sunset",
+        "accent": "#ff2d78", "accent2": "#00d9ff", "gold": "#ff6b35",
+        "bg": "#0a0e14", "panel": "#111820", "panel2": "#141b26",
+        "border": "#1a2332", "dim": "#8b95a1", "green": "#2ee6d6",
+        "red": "#ff4757",
+        "cover": "builtin:miami",
     },
     "abyss": {
         "title": "Abyss (глубина)",

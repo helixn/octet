@@ -210,14 +210,23 @@ def ensure_all(banner_size=(980, 170), palette: str = "sunset") -> dict:
     ASSETS.mkdir(parents=True, exist_ok=True)
     splash = ASSETS / "splash.png"
     icon = ASSETS / "icon.ico"
-    banner = ASSETS / ("banner_" + palette + ".png")
+    banner = ASSETS / "banner.png"
     coin = ASSETS / "coin.png"
+    # user-provided Miami Neon reference image as the primary banner
+    miami_src = ASSETS.parent.parent.parent / "banner_miami.jpg"
+    if not miami_src.exists():
+        miami_src = Path("C:/Users/wwwal/Documents/octet-hq/Miami Neon 1980's Retro Art - Etsy.jpg")
+    if miami_src.exists():
+        from PIL import Image as PILImage
+        img = PILImage.open(miami_src).convert("RGB")
+        img = img.resize((banner_size[0], banner_size[1]), PILImage.LANCZOS)
+        img.save(banner, quality=95)
+    elif not banner.exists() or banner_size != (980, 170):
+        make_banner(banner, *banner_size, palette=palette)
     if not splash.exists():
         make_splash(splash)
     if not icon.exists():
         make_icon(icon)
-    if not banner.exists() or banner_size != (980, 170):
-        make_banner(banner, *banner_size, palette=palette)
     if not coin.exists():
         make_coin_png(coin)
     return {"splash": splash, "icon": icon, "banner": banner, "coin": coin}
