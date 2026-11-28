@@ -21,17 +21,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling modules
 
 import customtkinter as ctk
 
-PINK = "#ff2d95"
-PINK_DARK = "#c2186f"
-CYAN = "#00e6ff"
-GOLD = "#ffc428"
-BG = "#0b0a18"
-PANEL = "#171233"
-PANEL2 = "#1d1740"
-BORDER = "#2a2150"
-DIM = "#a99dd6"
-GREEN = "#39ff88"
-RED = "#ff5566"
+PINK = "#ec4899"
+PINK_DARK = "#be185d"
+CYAN = "#38bdf8"
+GOLD = "#eab308"
+BG = "#0f1218"
+PANEL = "#171c26"
+PANEL2 = "#1f2530"
+BORDER = "#2a3342"
+DIM = "#94a3b8"
+TEXT = "#e2e8f0"
+GREEN = "#4ade80"
+RED = "#f87171"
 
 APPDATA_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "ViceCity"
 
@@ -77,7 +78,7 @@ def slider_row(parent, label, frm, to, init, fmt=str, width=210,
     slider.set(init)
     slider.pack(side="left", padx=10)
     val = ctk.CTkLabel(row, text=fmt(init), text_color=CYAN, width=90,
-                       font=("Consolas", 13))
+                       font=("Consolas", 12))
     val.pack(side="left")
     return row, var, slider
 
@@ -107,6 +108,17 @@ def run_gui() -> None:
     globals()["RED"] = T["red"]
     globals()["THEME"] = T
     palette = settings.get("theme", "vice")
+    # user custom colors override
+    if settings.get("custom_colors"):
+        T.update(settings["custom_colors"])
+        globals()["PINK"] = T["accent"]
+        globals()["CYAN"] = T["accent2"]
+        globals()["GOLD"] = T["gold"]
+        globals()["BG"] = T["bg"]
+        globals()["PANEL"] = T["panel"]
+        globals()["PANEL2"] = T["panel2"]
+        globals()["BORDER"] = T["border"]
+        globals()["DIM"] = T["dim"]
 
     assets = ensure_assets()
     ctk.set_appearance_mode("dark")
@@ -178,29 +190,33 @@ def run_gui() -> None:
 
     pages_host = ctk.CTkFrame(body, fg_color=BG)
     pages_host.pack(side="left", fill="both", expand=True, padx=14, pady=10)
+    pages_host.grid_rowconfigure(0, weight=1)
+    pages_host.grid_columnconfigure(0, weight=1)
 
     nav_buttons = {}
     page_frames = {}
 
     def show(name):
         for n, f in page_frames.items():
+            f.grid(row=0, column=0, sticky="nsew")
             if n == name:
-                f.pack(fill="both", expand=True)
-            else:
-                f.pack_forget()
+                f.tkraise()
         for n, b in nav_buttons.items():
-            b.configure(fg_color=PINK if n == name else "transparent",
-                        text_color="#0b0a18" if n == name else DIM)
+            active = (n == name)
+            b.configure(fg_color=PINK if active else "transparent",
+                        text_color="#ffffff" if active else DIM,
+                        font=("Segoe UI", 14, "bold" if active else "normal"))
 
     def add_nav(label):
-        b = ctk.CTkButton(sidebar, text=label, anchor="w", height=44,
-                          corner_radius=12, font=("Arial", 15, "bold"),
-                          fg_color="transparent", text_color=DIM,
+        b = ctk.CTkButton(sidebar, text=label, anchor="w", height=46,
+                          corner_radius=10, font=("Segoe UI", 14),
+                          fg_color="transparent", text_color=TEXT,
                           hover_color=PANEL2,
                           command=lambda: show(label))
         b.pack(fill="x", padx=12, pady=6)
         nav_buttons[label] = b
         page_frames[label] = ctk.CTkScrollableFrame(pages_host, fg_color=BG)
+        page_frames[label].grid(row=0, column=0, sticky="nsew")
         return page_frames[label]
 
     page_wallet = add_nav("💰  Кошелёк")
@@ -214,17 +230,17 @@ def run_gui() -> None:
 
     # ============================ WALLET PAGE ==================================
     wf = page_wallet
-    ctk.CTkLabel(wf, text="Кошелёк", font=("Arial Black", 30),
+    ctk.CTkLabel(wf, text="Кошелёк", font=("Segoe UI", 28, "bold"),
                  text_color=PINK).pack(anchor="w", padx=8, pady=(6, 10))
 
     addr_card = card(wf)
     addr_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(addr_card, text="АДРЕС", text_color=CYAN,
-                 font=("Consolas", 12, "bold")).pack(anchor="w", padx=20,
+    ctk.CTkLabel(addr_card, text="АДРЕС", text_color=TEXT,
+                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
                                                      pady=(14, 0))
     addr_var = ctk.StringVar(value=holder["w"]["address"])
     ctk.CTkEntry(addr_card, textvariable=addr_var, width=660,
-                 font=("Consolas", 13), state="readonly",
+                 font=("Consolas", 12), state="readonly",
                  fg_color=PANEL2, border_color=BORDER).pack(anchor="w",
                                                             padx=20, pady=4)
     ctk.CTkLabel(addr_card,
@@ -239,7 +255,7 @@ def run_gui() -> None:
     ctk.CTkLabel(bal_card, image=coin_img, text="").pack(side="left",
                                                          padx=24, pady=16)
     bal_var = ctk.StringVar(value="— VC")
-    ctk.CTkLabel(bal_card, textvariable=bal_var, font=("Arial Black", 40),
+    ctk.CTkLabel(bal_card, textvariable=bal_var, font=("Segoe UI", 34, "bold"),
                  text_color=GOLD).pack(side="left", padx=8)
     ctk.CTkLabel(bal_card, text="VC · Vice City", text_color=DIM).pack(
         side="left", padx=(0, 18), pady=(0, 26))
@@ -345,7 +361,7 @@ def run_gui() -> None:
         dlg.geometry("880x700")
         dlg.attributes("-topmost", True)
         ctk.CTkLabel(dlg, text="Запиши 24 слова БУМАГОЙ и спрячь",
-                     font=("Arial Black", 22), text_color=PINK).pack(
+                     font=("Segoe UI", 22, "bold"), text_color=PINK).pack(
             pady=(18, 2))
         ctk.CTkLabel(dlg, text="Это единственная копия ключей. Слова нельзя "
                                "восстановить из файла кошелька. Никому их "
@@ -366,7 +382,7 @@ def run_gui() -> None:
                 for i, word in enumerate(words[col * 6:(col + 1) * 6]):
                     n = col * 6 + i + 1
                     ctk.CTkLabel(colf, text=f"{n:2d}. {word}",
-                                 font=("Consolas", 16, "bold"),
+                                 font=("Segoe UI", 15, "bold"),
                                  text_color=CYAN).pack(anchor="w", pady=3)
 
         render_words()
@@ -423,7 +439,7 @@ def run_gui() -> None:
                       border_color=BORDER).pack(side="left", padx=6)
         ctk.CTkButton(brow, text="🆕 СОЗДАТЬ КОШЕЛЁК", command=do_create,
                       fg_color=PINK, hover_color=PINK_DARK,
-                      font=("Arial", 14, "bold"), height=40,
+                      font=("Segoe UI", 14, "bold"), height=40,
                       width=220).pack(side="left", padx=6)
 
     def restore_dialog():
@@ -433,7 +449,7 @@ def run_gui() -> None:
         dlg.geometry("760x460")
         dlg.attributes("-topmost", True)
         ctk.CTkLabel(dlg, text="Введи 24 слова (через пробел или с новых "
-                               "строк)", font=("Arial Black", 20),
+                               "строк)", font=("Segoe UI", 20, "bold"),
                      text_color=CYAN).pack(pady=(18, 6))
         words_box = ctk.CTkTextbox(dlg, height=140, font=("Consolas", 14),
                                    fg_color=PANEL2, border_width=1,
@@ -459,14 +475,14 @@ def run_gui() -> None:
 
         ctk.CTkButton(dlg, text="🔑 ВОССТАНОВИТЬ", command=do_restore,
                       fg_color=PINK, hover_color=PINK_DARK,
-                      font=("Arial", 14, "bold"), height=40,
+                      font=("Segoe UI", 14, "bold"), height=40,
                       width=220).pack(pady=10)
 
     cold_card = card(wf)
     cold_card.pack(fill="x", padx=8, pady=6)
     ctk.CTkLabel(cold_card, text="ХОЛОДНЫЙ КОШЕЛЁК · 24 слова "
-                                 "(BIP-39 → ML-DSA seed)", text_color=CYAN,
-                 font=("Consolas", 12, "bold")).pack(anchor="w", padx=20,
+                                 "(BIP-39 → ML-DSA seed)", text_color=TEXT,
+                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
                                                      pady=(12, 0))
     ctk.CTkLabel(cold_card, text="24 слова = 256 бит энтропии = seed ключей. "
                                  "Одни и те же слова на любом устройстве "
@@ -572,7 +588,7 @@ def run_gui() -> None:
 
     ctk.CTkButton(send_card, text="➤ ОТПРАВИТЬ", command=do_send,
                   fg_color=PINK, hover_color=PINK_DARK,
-                  font=("Arial", 15, "bold"), height=42, width=200).pack(
+                  font=("Segoe UI", 14, "bold"), height=42, width=200).pack(
         pady=(2, 14))
 
     # ------------------------ private mode (Tier 2) ----------------------------
@@ -728,15 +744,15 @@ def run_gui() -> None:
 
     # ============================ MINING PAGE ==================================
     mf = page_mining
-    ctk.CTkLabel(mf, text="Майнинг", font=("Arial Black", 30),
+    ctk.CTkLabel(mf, text="Майнинг", font=("Segoe UI", 28, "bold"),
                  text_color=CYAN).pack(anchor="w", padx=8, pady=(6, 10))
 
     gpus = mining_core.list_gpus()
     gpu_card = card(mf)
     gpu_card.pack(fill="x", padx=8, pady=6)
     ctk.CTkLabel(gpu_card, text="КАРТЫ · power limit, W (0 = без лимита)",
-                 text_color=CYAN,
-                 font=("Consolas", 12, "bold")).pack(anchor="w", padx=20,
+                 text_color=TEXT,
+                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
                                                      pady=(12, 0))
     gpu_frame = ctk.CTkScrollableFrame(gpu_card, fg_color="transparent",
                                        height=150)
@@ -760,8 +776,8 @@ def run_gui() -> None:
 
     sliders_card = card(mf)
     sliders_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(sliders_card, text="ПАРАМЕТРЫ", text_color=CYAN,
-                 font=("Consolas", 12, "bold")).pack(anchor="w", padx=20,
+    ctk.CTkLabel(sliders_card, text="ПАРАМЕТРЫ", text_color=TEXT,
+                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
                                                      pady=(12, 0))
     cores_row, cores_var, _ = slider_row(
         sliders_card, "Ядра CPU:", 1, mining_core.cpu_count(),
@@ -851,22 +867,22 @@ def run_gui() -> None:
     mrow.pack(pady=6)
     ctk.CTkButton(mrow, text="🚀 ЗАПУСТИТЬ МАЙНИНГ", command=start_mining,
                   fg_color=PINK, hover_color=PINK_DARK,
-                  font=("Arial", 15, "bold"), height=42, width=220).pack(
+                  font=("Segoe UI", 14, "bold"), height=42, width=220).pack(
         side="left", padx=8)
     ctk.CTkButton(mrow, text="⏹ СТОП", command=stop_mining,
                   fg_color=PANEL2, hover_color="#3a2f66", border_width=1,
-                  border_color=BORDER, font=("Arial", 15, "bold"),
+                  border_color=BORDER, font=("Segoe UI", 14, "bold"),
                   height=42, width=130).pack(side="left", padx=8)
 
     # ============================ NODE PAGE ====================================
     nf = page_node
-    ctk.CTkLabel(nf, text="Нода", font=("Arial Black", 30),
+    ctk.CTkLabel(nf, text="Нода", font=("Segoe UI", 28, "bold"),
                  text_color=GOLD).pack(anchor="w", padx=8, pady=(6, 10))
 
     ncard = card(nf)
     ncard.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(ncard, text="ПАРАМЕТРЫ НОДЫ (vicd)", text_color=CYAN,
-                 font=("Consolas", 12, "bold")).pack(anchor="w", padx=20,
+    ctk.CTkLabel(ncard, text="ПАРАМЕТРЫ НОДЫ (vicd)", text_color=TEXT,
+                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
                                                      pady=(12, 0))
     node_path = ctk.StringVar(
         value=str(Path(__file__).resolve().parents[2] / "node" / "target"
@@ -927,16 +943,16 @@ def run_gui() -> None:
     nrow.pack(pady=6)
     ctk.CTkButton(nrow, text="▶ ЗАПУСТИТЬ НОДУ", command=start_node,
                   fg_color=GOLD, hover_color="#d8a020", text_color="#0b0a18",
-                  font=("Arial", 15, "bold"), height=42, width=200).pack(
+                  font=("Segoe UI", 14, "bold"), height=42, width=200).pack(
         side="left", padx=8)
     ctk.CTkButton(nrow, text="⏹ СТОП", command=stop_node,
                   fg_color=PANEL2, hover_color="#3a2f66", border_width=1,
-                  border_color=BORDER, font=("Arial", 15, "bold"),
+                  border_color=BORDER, font=("Segoe UI", 14, "bold"),
                   height=42, width=130).pack(side="left", padx=8)
 
     # ============================ POOL PAGE ====================================
     pf = page_pool
-    ctk.CTkLabel(pf, text="Пул", font=("Arial Black", 30),
+    ctk.CTkLabel(pf, text="Пул", font=("Segoe UI", 28, "bold"),
                  text_color=CYAN).pack(anchor="w", padx=8, pady=(6, 10))
     ctk.CTkLabel(pf, text="Свой майнинг-пул: майнеры подключают gpu_miner "
                           "к адресу пула; пул раздаёт jobs ноды, "
@@ -950,15 +966,15 @@ def run_gui() -> None:
     hw_card = card(pf)
     hw_card.pack(fill="x", padx=8, pady=6)
     ctk.CTkLabel(hw_card, text="ТРЕБОВАНИЯ К МОЩНОСТИ (пороги — слайдеры)",
-                 text_color=CYAN,
-                 font=("Consolas", 12, "bold")).pack(anchor="w", padx=20,
+                 text_color=TEXT,
+                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
                                                      pady=(12, 0))
     hw_pill = ctk.CTkLabel(
         hw_card,
         text=("✓ МОЩНОСТЬ ДОСТАТОЧНА" if gate["ok"] else
               "✗ НИЖЕ ПОРОГА — пул не запустится"),
         text_color=GREEN if gate["ok"] else RED,
-        font=("Arial", 15, "bold"), fg_color=PANEL2, corner_radius=10,
+        font=("Segoe UI", 14, "bold"), fg_color=PANEL2, corner_radius=10,
         height=34)
     hw_pill.pack(anchor="w", padx=20, pady=6)
     ram_row, ram_min_var, _ = slider_row(
@@ -976,8 +992,8 @@ def run_gui() -> None:
 
     pool_card = card(pf)
     pool_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(pool_card, text="НАСТРОЙКИ ПУЛА", text_color=CYAN,
-                 font=("Consolas", 12, "bold")).pack(anchor="w", padx=20,
+    ctk.CTkLabel(pool_card, text="НАСТРОЙКИ ПУЛА", text_color=TEXT,
+                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
                                                      pady=(12, 0))
     pool_name_var = ctk.StringVar(
         value=settings.get("wallet_name", "My Vice Pool") + " Pool")
@@ -1074,16 +1090,16 @@ def run_gui() -> None:
     prow.pack(pady=6)
     ctk.CTkButton(prow, text="▶ ЗАПУСТИТЬ ПУЛ", command=start_pool,
                   fg_color=CYAN, hover_color="#00b0cc", text_color="#0b0a18",
-                  font=("Arial", 15, "bold"), height=42,
+                  font=("Segoe UI", 14, "bold"), height=42,
                   width=200).pack(side="left", padx=8)
     ctk.CTkButton(prow, text="⏹ СТОП", command=stop_pool,
                   fg_color=PANEL2, hover_color="#3a2f66", border_width=1,
-                  border_color=BORDER, font=("Arial", 15, "bold"),
+                  border_color=BORDER, font=("Segoe UI", 14, "bold"),
                   height=42, width=130).pack(side="left", padx=8)
 
     # ============================ THEME PAGE ===================================
     tf = page_theme
-    ctk.CTkLabel(tf, text="Оформление", font=("Arial Black", 30),
+    ctk.CTkLabel(tf, text="Оформление", font=("Segoe UI", 28, "bold"),
                  text_color=PINK).pack(anchor="w", padx=8, pady=(6, 10))
     ctk.CTkLabel(tf, text="Цвета, обложка и имя кошелька. «Применить» "
                           "перезапускает окно с новой темой.",
@@ -1093,8 +1109,8 @@ def run_gui() -> None:
     preset_card = card(tf)
     preset_card.pack(fill="x", padx=8, pady=6)
     ctk.CTkLabel(preset_card, text="ТЕМЫ (пресеты + палитры обложки)",
-                 text_color=CYAN,
-                 font=("Consolas", 12, "bold")).pack(anchor="w", padx=20,
+                 text_color=TEXT,
+                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
                                                      pady=(12, 4))
     pr_row = ctk.CTkFrame(preset_card, fg_color="transparent")
     pr_row.pack(padx=20, pady=4)
@@ -1111,8 +1127,8 @@ def run_gui() -> None:
 
     color_card = card(tf)
     color_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(color_card, text="СВОИ ЦВЕТА", text_color=CYAN,
-                 font=("Consolas", 12, "bold")).pack(anchor="w", padx=20,
+    ctk.CTkLabel(color_card, text="СВОИ ЦВЕТА", text_color=TEXT,
+                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
                                                      pady=(12, 4))
     color_row = ctk.CTkFrame(color_card, fg_color="transparent")
     color_row.pack(padx=20, pady=4)
@@ -1141,8 +1157,8 @@ def run_gui() -> None:
 
     cover_card = card(tf)
     cover_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(cover_card, text="ОБЛОЖКА", text_color=CYAN,
-                 font=("Consolas", 12, "bold")).pack(anchor="w", padx=20,
+    ctk.CTkLabel(cover_card, text="ОБЛОЖКА", text_color=TEXT,
+                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
                                                      pady=(12, 4))
     cover_row = ctk.CTkFrame(cover_card, fg_color="transparent")
     cover_row.pack(padx=20, pady=4)
@@ -1180,13 +1196,13 @@ def run_gui() -> None:
     name_card = card(tf)
     name_card.pack(fill="x", padx=8, pady=6)
     ctk.CTkLabel(name_card, text="ИМЯ КОШЕЛЬКА (локальное, видно в сайдбаре "
-                                 "и пуле)", text_color=CYAN,
-                 font=("Consolas", 12, "bold")).pack(anchor="w", padx=20,
+                                 "и пуле)", text_color=TEXT,
+                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
                                                      pady=(12, 4))
     name_var = ctk.StringVar(
         value=settings.get("wallet_name", "My Vice Wallet"))
     ctk.CTkEntry(name_card, textvariable=name_var, width=420,
-                 font=("Consolas", 13), fg_color=PANEL2,
+                 font=("Consolas", 12), fg_color=PANEL2,
                  border_color=BORDER).pack(anchor="w", padx=20, pady=4)
     ctk.CTkLabel(name_card, text="Уникальность on-chain (регистрация имени "
                                  "нотой) — Tier-2 роадмап; сейчас имя "
@@ -1206,7 +1222,7 @@ def run_gui() -> None:
 
     # ============================ ABOUT PAGE ===================================
     af = page_about
-    ctk.CTkLabel(af, text="VICE CITY (VC)", font=("Arial Black", 42),
+    ctk.CTkLabel(af, text="VICE CITY (VC)", font=("Segoe UI", 36, "bold"),
                  text_color=GOLD).pack(pady=(26, 4))
     for ln in (
         "PoW: OctetHash v0.3 — 4 ГиБ датасет, re-key каждый блок, +2 ГиБ/год",
@@ -1218,7 +1234,7 @@ def run_gui() -> None:
         "Репозиторий: github.com/helixn/octet",
     ):
         ctk.CTkLabel(af, text=ln, text_color=DIM,
-                     font=("Consolas", 13)).pack(pady=2)
+                     font=("Consolas", 12)).pack(pady=2)
 
     def restart_app():
         root.destroy()

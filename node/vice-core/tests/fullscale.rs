@@ -11,6 +11,8 @@ fn fullscale_final_matches_gpu_dump() {
         .nth(2)
         .expect("repo root")
         .to_path_buf();
+    eprintln!("root = {:?}, exists = {}", root,
+              root.join("tests/fullscale/full_final.bin").exists());
     let gpu_final = std::fs::read(root.join("tests/fullscale/full_final.bin"))
         .expect("tests/fullscale/full_final.bin");
 

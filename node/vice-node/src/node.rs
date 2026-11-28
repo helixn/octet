@@ -292,7 +292,7 @@ impl NodeState {
         // greedy mempool packing under the block budget (skip oversize)
         let mut packed_bytes = serde_json::to_vec(&txs[0]).map(|v| v.len())
             .unwrap_or(0);
-        let mut mem: Vec<Transaction> = self.mempool.values().cloned().collect();
+        let mem: Vec<Transaction> = self.mempool.values().cloned().collect();
         for cand in mem {
             let sz = serde_json::to_vec(&cand).map(|v| v.len()).unwrap_or(usize::MAX);
             if packed_bytes + sz <= self.params.max_block_bytes - 2048 {
@@ -854,12 +854,10 @@ fn route(method: &str, url: &str, body: &str, st: &mut NodeState)
                             };
                             let vk_raw = hex::decode(
                                 ns["vk"].as_str().unwrap_or_default()).ok()?;
-                            if vk_from_bytes(&vk_raw).is_none() {
-                                return None;
-                            }
+                            vk_from_bytes(&vk_raw)?;
                             let path: Vec<[u8; 32]> = ns["path"].as_array()?
                                 .iter()
-                                .map(|p| decode32(p))
+                                .map(&decode32)
                                 .collect::<Option<Vec<_>>>()?;
                             Some(vice_core::tx::NoteSpend {
                                 opening: vice_core::notes::NoteOpening {
@@ -928,7 +926,7 @@ fn route(method: &str, url: &str, body: &str, st: &mut NodeState)
                     serde_json::json!({
                         "index": index,
                         "path": path.iter()
-                            .map(|p| hex::encode(p)).collect::<Vec<_>>(),
+                            .map(hex::encode).collect::<Vec<_>>(),
                     }).to_string(),
                 ),
                 None => (404, "{\"error\":\"note not found\"}".into()),
