@@ -190,17 +190,16 @@ def run_gui() -> None:
 
     pages_host = ctk.CTkFrame(body, fg_color=BG)
     pages_host.pack(side="left", fill="both", expand=True, padx=14, pady=10)
-    pages_host.grid_rowconfigure(0, weight=1)
-    pages_host.grid_columnconfigure(0, weight=1)
 
     nav_buttons = {}
     page_frames = {}
 
     def show(name):
         for n, f in page_frames.items():
-            f.grid(row=0, column=0, sticky="nsew")
             if n == name:
-                f.tkraise()
+                f.pack(fill="both", expand=True)
+            else:
+                f.pack_forget()
         for n, b in nav_buttons.items():
             active = (n == name)
             b.configure(fg_color=PINK if active else "transparent",
@@ -216,7 +215,6 @@ def run_gui() -> None:
         b.pack(fill="x", padx=12, pady=6)
         nav_buttons[label] = b
         page_frames[label] = ctk.CTkScrollableFrame(pages_host, fg_color=BG)
-        page_frames[label].grid(row=0, column=0, sticky="nsew")
         return page_frames[label]
 
     page_wallet = add_nav("💰  Кошелёк")
