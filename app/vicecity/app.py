@@ -629,9 +629,20 @@ def run_gui() -> None:
         return commit, rho.hex(), r.hex()
 
     def shield():
+        btn_shield.configure(state="disabled", text="⏳ экранирование…")
+        btn_unshield.configure(state="disabled")
+        priv_info.configure(text="создаю ноту…", text_color=CYAN)
+        try:
+            _shield_inner()
+        finally:
+            btn_shield.configure(state="normal", text="🔒 Экранировать")
+            btn_unshield.configure(state="normal")
+
+    def _shield_inner():
         amount = int(float(send_amount_var.get()))
         if amount <= 0:
-            copy_info.configure(text="✗ задай сумму слайдером отправки")
+            priv_info.configure(text="✗ задай сумму слайдером «Отправить»",
+                                text_color=RED)
             return
         try:
             all_utxos = gm.http_json(node_url.get() + "/api/utxos?commit="
@@ -639,7 +650,9 @@ def run_gui() -> None:
             utxos = sorted(all_utxos, key=lambda u: -u["amount"])[:50]
             total = sum(u["amount"] for u in utxos)
             if total < amount:
-                copy_info.configure(text=f"✗ прозрачных средств {total} < {amount}")
+                priv_info.configure(
+                    text=f"✗ прозрачных средств {total} < {amount}",
+                    text_color=RED)
                 return
             commit, rho_hex, r_hex = _new_note_commit(amount)
             inputs = [{"prev_txid": u["prev_txid"],
@@ -665,17 +678,35 @@ def run_gui() -> None:
                                      rho_hex, r_hex)
                 refresh_notes()
                 root.after(300, refresh_balance)
-                copy_info.configure(text=f"🔒 {amount} VC экранировано в ноту")
+                priv_info.configure(
+                    text=f"🔒 {amount} VC → нота в mempool, жди блок (~1 мин)"
+                         " — баланс уйдёт из прозрачных", text_color=GREEN)
             else:
-                copy_info.configure(text=f"✗ отклонено: {res.get('error')}")
+                priv_info.configure(text=f"✗ отклонено: {res.get('error')}",
+                                    text_color=RED)
         except Exception as e:
-            copy_info.configure(text=f"✗ {e.__class__.__name__}: {e}")
+            priv_info.configure(text=f"✗ {e.__class__.__name__}: {e}",
+                                text_color=RED)
 
     def unshield():
-        # pick the first unspent note that is actually mined into the tree
+        btn_unshield.configure(state="disabled", text="⏳ раскрытие…")
+        btn_shield.configure(state="disabled")
+        priv_info.configure(text="ищу ноту в дереве…", text_color=CYAN)
+        try:
+            _unshield_inner()
+        finally:
+            btn_unshield.configure(state="normal", text="🔓 Раскрыть")
+            btn_shield.configure(state="normal")
+
+    def _unshield_inner():
+        notes = wallet_core.unspent_notes()
+        if not notes:
+            priv_info.configure(text="✗ нет нот для раскрытия",
+                                text_color=RED)
+            return
         n = None
         pinfo = None
-        for cand in wallet_core.unspent_notes():
+        for cand in notes:
             try:
                 pinfo = gm.http_json(node_url.get() + "/api/note_path?commit="
                                      + cand["commit_hex"], timeout=5)
@@ -684,8 +715,8 @@ def run_gui() -> None:
             except Exception:
                 continue
         if n is None:
-            copy_info.configure(text="✗ нет смайненных нот (экранируй и "
-                                     "дождись блока)")
+            priv_info.configure(text="✗ нет смайненных нот (экранируй и "
+                                     "дождись блока)", text_color=RED)
             return
         try:
             built = gm.http_json(node_url.get() + "/api/tx_unsigned", {
@@ -715,22 +746,33 @@ def run_gui() -> None:
                 wallet_core.mark_note_spent(n["commit_hex"])  # горит в блоке
                 refresh_notes()
                 root.after(300, refresh_balance)
-                copy_info.configure(text=f"🔓 {n['amount']} VC раскрыто "
-                                         f"в прозрачные")
+                priv_info.configure(
+                    text=f"🔓 {n['amount']} VC раскрыто — транзакция в "
+                         f"mempool, жди блок (~1 мин)", text_color=GREEN)
             else:
-                copy_info.configure(text=f"✗ отклонено: {res.get('error')}")
+                priv_info.configure(text=f"✗ отклонено: {res.get('error')}",
+                                    text_color=RED)
         except Exception as e:
-            copy_info.configure(text=f"✗ {e.__class__.__name__}: {e}")
+            priv_info.configure(text=f"✗ {e.__class__.__name__}: {e}",
+                                text_color=RED)
 
     priv_row = ctk.CTkFrame(priv_card, fg_color="transparent")
     priv_row.pack(pady=(4, 6))
-    ctk.CTkButton(priv_row, text="🔒 Экранировать", command=shield,
-                  fg_color=CYAN, hover_color="#00b0cc", text_color="#0b0a18",
-                  height=38, width=180).pack(side="left", padx=6)
-    ctk.CTkButton(priv_row, text="🔓 Раскрыть", command=unshield,
-                  fg_color=PANEL2, hover_color=PANEL, height=38, width=160,
-                  border_width=1, border_color=BORDER).pack(side="left",
-                                                            padx=6)
+    btn_shield = ctk.CTkButton(priv_row, text="🔒 Экранировать",
+                               command=lambda: shield(),
+                               fg_color=CYAN, hover_color="#00b0cc",
+                               text_color="#0b0a18", height=38, width=180)
+    btn_shield.pack(side="left", padx=6)
+    btn_unshield = ctk.CTkButton(priv_row, text="🔓 Раскрыть",
+                                 command=lambda: unshield(),
+                                 fg_color=PANEL2, hover_color=PANEL,
+                                 height=38, width=160,
+                                 border_width=1, border_color=BORDER)
+    btn_unshield.pack(side="left", padx=6)
+    priv_info = ctk.CTkLabel(priv_card, text="", text_color=GOLD,
+                             font=("Consolas", 12), wraplength=900,
+                             justify="left")
+    priv_info.pack(anchor="w", padx=20, pady=(0, 6))
     ctk.CTkLabel(priv_card, text="Сумма экранирования = слайдер «Отправить». "
                                  "Ноты (rho/r) хранятся только в твоём "
                                  "wallet notes.json. Трата ноты раскрывает "
