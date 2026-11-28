@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use vice_core::addr::vk_from_bytes;
 use vice_core::tx::{merkle_root, validate_block, Block, BlockHeader,
                     Transaction, UtxoSet};
 use vice_core::{block_seed, gen_cache, Params};
@@ -205,6 +206,13 @@ impl NodeState {
         if tx.is_coinbase() || tx.outputs.is_empty() {
             return Err("coinbase/empty tx rejected".into());
         }
+        // mempool admission: an unmineable oversize tx would jam the pool
+        // forever (gate-review observation — BlockTooLarge jam found live)
+        let tx_size = serde_json::to_vec(&tx).map(|v| v.len()).unwrap_or(usize::MAX);
+        if tx_size > self.params.max_block_bytes / 3 {
+            return Err(format!("tx too large: {tx_size} B (max {})",
+                               self.params.max_block_bytes / 3));
+        }
         let txid_hex = hex::encode(tx.txid());
         let mut in_total = 0u64;
         let mut spent = Vec::new();
@@ -281,7 +289,17 @@ impl NodeState {
             }],
             offer: None,
         }];
-        txs.extend(self.mempool.values().cloned());
+        // greedy mempool packing under the block budget (skip oversize)
+        let mut packed_bytes = serde_json::to_vec(&txs[0]).map(|v| v.len())
+            .unwrap_or(0);
+        let mut mem: Vec<Transaction> = self.mempool.values().cloned().collect();
+        for cand in mem {
+            let sz = serde_json::to_vec(&cand).map(|v| v.len()).unwrap_or(usize::MAX);
+            if packed_bytes + sz <= self.params.max_block_bytes - 2048 {
+                packed_bytes += sz;
+                txs.push(cand);
+            }
+        }
         let txids: Vec<[u8; 32]> = txs.iter().map(|t| t.txid()).collect();
         let seed_block = block_seed(&self.tip_solution(), height);
         let mut timestamp = now();
@@ -824,19 +842,53 @@ fn route(method: &str, url: &str, body: &str, st: &mut NodeState)
                 serde_json::from_str(body);
             match parsed {
                 Ok(v) => {
-                    let mk_in = |i: &serde_json::Value| vice_core::tx::TxIn {
-                        prev_txid: i["prev_txid"].as_str()
-                            .unwrap_or_default().to_string(),
-                        out_index: i["out_index"].as_u64().unwrap_or(0) as u32,
-                        vk: Vec::new(),
-                        sig: Vec::new(),
-                        note_spend: None,
+                    // Tier 2 support: inputs may carry a note spend
+                    // (opening + index + path) — the canonical builder
+                    // folds it into the txid so the owner signature binds
+                    // everything; outputs may be note commitments.
+                    let mk_in = |i: &serde_json::Value| {
+                        let note_spend = i.get("note_spend").and_then(|ns| {
+                            let decode32 = |s: &serde_json::Value| -> Option<[u8; 32]> {
+                                let raw = hex::decode(s.as_str()?).ok()?;
+                                raw.try_into().ok()
+                            };
+                            let vk_raw = hex::decode(
+                                ns["vk"].as_str().unwrap_or_default()).ok()?;
+                            if vk_from_bytes(&vk_raw).is_none() {
+                                return None;
+                            }
+                            let path: Vec<[u8; 32]> = ns["path"].as_array()?
+                                .iter()
+                                .map(|p| decode32(p))
+                                .collect::<Option<Vec<_>>>()?;
+                            Some(vice_core::tx::NoteSpend {
+                                opening: vice_core::notes::NoteOpening {
+                                    vk: vk_raw,
+                                    amount: ns["amount"].as_u64()?,
+                                    rho: decode32(&ns["rho"])?,
+                                    r: decode32(&ns["r"])?,
+                                },
+                                index: ns["index"].as_u64()? as usize,
+                                path,
+                            })
+                        });
+                        vice_core::tx::TxIn {
+                            prev_txid: i["prev_txid"].as_str()
+                                .unwrap_or_default().to_string(),
+                            out_index: i["out_index"].as_u64().unwrap_or(0)
+                                as u32,
+                            vk: Vec::new(),
+                            sig: Vec::new(),
+                            note_spend,
+                        }
                     };
                     let mk_out = |o: &serde_json::Value| vice_core::tx::TxOut {
                         commit: o["commit"].as_str().unwrap_or_default()
                             .to_string(),
                         amount: o["amount"].as_u64().unwrap_or(0),
-                        note_commit: None,
+                        note_commit: o.get("note_commit").and_then(|v| {
+                            v.as_str().map(str::to_string)
+                        }),
                     };
                     let tx = vice_core::tx::Transaction {
                         version: 1,
@@ -857,6 +909,29 @@ fn route(method: &str, url: &str, body: &str, st: &mut NodeState)
                 }
                 Err(e) => (400,
                     serde_json::json!({"error": e.to_string()}).to_string()),
+            }
+        }
+        ("GET", "/api/nullifier_spent") => {
+            let Some(nf) = q("nf") else {
+                return (400, "{\"error\":\"nf=? required\"}".into());
+            };
+            (200, serde_json::json!({"spent": st.nullifier_spent(&nf)})
+                .to_string())
+        }
+        ("GET", "/api/note_path") => {
+            let Some(commit) = q("commit") else {
+                return (400, "{\"error\":\"commit=? required\"}".into());
+            };
+            match st.note_path_for(&commit) {
+                Some((index, path)) => (
+                    200,
+                    serde_json::json!({
+                        "index": index,
+                        "path": path.iter()
+                            .map(|p| hex::encode(p)).collect::<Vec<_>>(),
+                    }).to_string(),
+                ),
+                None => (404, "{\"error\":\"note not found\"}".into()),
             }
         }
         ("GET", "/api/mempool") => (

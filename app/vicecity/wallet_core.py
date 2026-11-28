@@ -184,3 +184,45 @@ def selftest() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(selftest())
+
+
+# --- note inventory (Tier 2): local openings the wallet can spend ----------
+
+def notes_file() -> Path:
+    return WALLET_DIR / "notes.json"
+
+
+def load_notes() -> list[dict]:
+    f = notes_file()
+    if not f.exists():
+        return []
+    return json.loads(f.read_text(encoding="utf-8")).get("notes", [])
+
+
+def save_notes(notes: list[dict]) -> None:
+    WALLET_DIR.mkdir(parents=True, exist_ok=True)
+    notes_file().write_text(
+        json.dumps({"notes": notes}, indent=2), encoding="utf-8")
+
+
+def add_note(commit_hex: str, vk_hex: str, amount: int,
+             rho_hex: str, r_hex: str) -> None:
+    notes = load_notes()
+    if any(n["commit_hex"] == commit_hex for n in notes):
+        return
+    notes.append({"commit_hex": commit_hex, "vk_hex": vk_hex,
+                  "amount": amount, "rho_hex": rho_hex, "r_hex": r_hex,
+                  "spent": False})
+    save_notes(notes)
+
+
+def mark_note_spent(commit_hex: str) -> None:
+    notes = load_notes()
+    for n in notes:
+        if n["commit_hex"] == commit_hex:
+            n["spent"] = True
+    save_notes(notes)
+
+
+def unspent_notes() -> list[dict]:
+    return [n for n in load_notes() if not n.get("spent")]

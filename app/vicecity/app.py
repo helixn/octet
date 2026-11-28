@@ -526,12 +526,19 @@ def run_gui() -> None:
             if len(dst) != 64:
                 copy_info.configure(text="✗ commit получателя = 64 hex-символа")
                 return
-            utxos = gm.http_json(node_url.get() + "/api/utxos?commit="
-                                 + commit_hex, timeout=5)["utxos"]
-            if not utxos:
+            all_utxos = gm.http_json(node_url.get() + "/api/utxos?commit="
+                                     + commit_hex, timeout=5)["utxos"]
+            if not all_utxos:
                 copy_info.configure(text="✗ нет средств (нода офлайн?)")
                 return
+            amount = int(float(send_amount_var.get()))
+            # largest-first until covered, capped at 50 inputs (block size)
+            utxos = sorted(all_utxos, key=lambda u: -u["amount"])[:50]
             total = sum(u["amount"] for u in utxos)
+            if total < amount:
+                copy_info.configure(text=f"✗ крупные UTXO не покрывают "
+                                         f"{amount} (всего {total})")
+                return
             amount = int(float(send_amount_var.get()))
             if amount <= 0 or amount > total:
                 copy_info.configure(text=f"✗ сумма вне диапазона 0…{total}")
@@ -567,6 +574,157 @@ def run_gui() -> None:
                   fg_color=PINK, hover_color=PINK_DARK,
                   font=("Arial", 15, "bold"), height=42, width=200).pack(
         pady=(2, 14))
+
+    # ------------------------ private mode (Tier 2) ----------------------------
+    import secrets as _secrets
+    priv_card = card(wf)
+    priv_card.pack(fill="x", padx=8, pady=6)
+    ctk.CTkLabel(priv_card, text="🔒 ПРИВАТНЫЙ РЕЖИМ (Tier 2 · ноты)",
+                 text_color=CYAN, font=("Consolas", 12, "bold")).pack(
+        anchor="w", padx=20, pady=(12, 0))
+    notes_lbl = ctk.CTkLabel(priv_card, text="ноты: …", text_color=GOLD,
+                             font=("Consolas", 13, "bold"))
+    notes_lbl.pack(anchor="w", padx=20, pady=2)
+
+    def refresh_notes():
+        # reconcile: a note whose nullifier is burned on-chain is spent
+        try:
+            for n in wallet_core.unspent_notes():
+                nf = hashlib.blake2b(
+                    b"vice-nullifier" + bytes.fromhex(n["rho_hex"]) +
+                    bytes.fromhex(n["commit_hex"]), digest_size=32).hexdigest()
+                r = gm.http_json(node_url.get() + f"/api/nullifier_spent?nf={nf}",
+                                 timeout=3)
+                if r["spent"]:
+                    wallet_core.mark_note_spent(n["commit_hex"])
+        except Exception:
+            pass
+        notes = wallet_core.unspent_notes()
+        total = sum(n["amount"] for n in notes)
+        notes_lbl.configure(text=f"нот: {len(notes)} · "
+                                 f"приватный баланс: {total} VC")
+
+    refresh_notes()
+
+    def _new_note_commit(amount):
+        rho = _secrets.token_bytes(32)
+        r = _secrets.token_bytes(32)
+        vk = bytes.fromhex(holder["w"]["vk_hex"])
+        commit = hashlib.blake2b(b"vice-note" + vk + amount.to_bytes(8, "little")
+                                 + rho + r, digest_size=32).hexdigest()
+        return commit, rho.hex(), r.hex()
+
+    def shield():
+        amount = int(float(send_amount_var.get()))
+        if amount <= 0:
+            copy_info.configure(text="✗ задай сумму слайдером отправки")
+            return
+        try:
+            all_utxos = gm.http_json(node_url.get() + "/api/utxos?commit="
+                                     + commit_hex, timeout=5)["utxos"]
+            utxos = sorted(all_utxos, key=lambda u: -u["amount"])[:50]
+            total = sum(u["amount"] for u in utxos)
+            if total < amount:
+                copy_info.configure(text=f"✗ прозрачных средств {total} < {amount}")
+                return
+            commit, rho_hex, r_hex = _new_note_commit(amount)
+            inputs = [{"prev_txid": u["prev_txid"],
+                       "out_index": u["out_index"]} for u in utxos]
+            outputs = [{"commit": commit_hex, "amount": amount,
+                        "note_commit": commit}]
+            if total - amount > 0:
+                outputs.append({"commit": commit_hex,
+                                "amount": total - amount})
+            built = gm.http_json(node_url.get() + "/api/tx_unsigned",
+                                 {"inputs": inputs, "outputs": outputs},
+                                 timeout=10)
+            tx = json.loads(built["tx"])
+            txid_bytes = bytes.fromhex(built["txid"])
+            sk_bytes = bytes.fromhex(holder["w"]["sk_hex"])
+            sig = _py_dsa.sign(sk_bytes, txid_bytes)
+            for inp in tx["inputs"]:
+                inp["vk"] = list(bytes.fromhex(holder["w"]["vk_hex"]))
+                inp["sig"] = list(sig)
+            res = gm.http_json(node_url.get() + "/api/tx", tx, timeout=15)
+            if "accepted" in res:
+                wallet_core.add_note(commit, holder["w"]["vk_hex"], amount,
+                                     rho_hex, r_hex)
+                refresh_notes()
+                root.after(300, refresh_balance)
+                copy_info.configure(text=f"🔒 {amount} VC экранировано в ноту")
+            else:
+                copy_info.configure(text=f"✗ отклонено: {res.get('error')}")
+        except Exception as e:
+            copy_info.configure(text=f"✗ {e.__class__.__name__}: {e}")
+
+    def unshield():
+        # pick the first unspent note that is actually mined into the tree
+        n = None
+        pinfo = None
+        for cand in wallet_core.unspent_notes():
+            try:
+                pinfo = gm.http_json(node_url.get() + "/api/note_path?commit="
+                                     + cand["commit_hex"], timeout=5)
+                n = cand
+                break
+            except Exception:
+                continue
+        if n is None:
+            copy_info.configure(text="✗ нет смайненных нот (экранируй и "
+                                     "дождись блока)")
+            return
+        try:
+            built = gm.http_json(node_url.get() + "/api/tx_unsigned", {
+                "inputs": [{
+                    "prev_txid": hashlib.blake2b(
+                        b"vice-nullifier" +
+                        bytes.fromhex(n["rho_hex"]) +
+                        bytes.fromhex(n["commit_hex"]),
+                        digest_size=32).hexdigest(),
+                    "out_index": 0,
+                    "note_spend": {
+                        "vk": n["vk_hex"], "amount": n["amount"],
+                        "rho": n["rho_hex"], "r": n["r_hex"],
+                        "index": pinfo["index"], "path": pinfo["path"],
+                    },
+                }],
+                "outputs": [{"commit": commit_hex, "amount": n["amount"]}],
+            }, timeout=10)
+            tx = json.loads(built["tx"])
+            txid_bytes = bytes.fromhex(built["txid"])
+            sk_bytes = bytes.fromhex(holder["w"]["sk_hex"])
+            sig = _py_dsa.sign(sk_bytes, txid_bytes)
+            tx["inputs"][0]["vk"] = list(bytes.fromhex(n["vk_hex"]))
+            tx["inputs"][0]["sig"] = list(sig)
+            res = gm.http_json(node_url.get() + "/api/tx", tx, timeout=15)
+            if "accepted" in res:
+                wallet_core.mark_note_spent(n["commit_hex"])  # горит в блоке
+                refresh_notes()
+                root.after(300, refresh_balance)
+                copy_info.configure(text=f"🔓 {n['amount']} VC раскрыто "
+                                         f"в прозрачные")
+            else:
+                copy_info.configure(text=f"✗ отклонено: {res.get('error')}")
+        except Exception as e:
+            copy_info.configure(text=f"✗ {e.__class__.__name__}: {e}")
+
+    priv_row = ctk.CTkFrame(priv_card, fg_color="transparent")
+    priv_row.pack(pady=(4, 6))
+    ctk.CTkButton(priv_row, text="🔒 Экранировать", command=shield,
+                  fg_color=CYAN, hover_color="#00b0cc", text_color="#0b0a18",
+                  height=38, width=180).pack(side="left", padx=6)
+    ctk.CTkButton(priv_row, text="🔓 Раскрыть", command=unshield,
+                  fg_color=PANEL2, hover_color=PANEL, height=38, width=160,
+                  border_width=1, border_color=BORDER).pack(side="left",
+                                                            padx=6)
+    ctk.CTkLabel(priv_card, text="Сумма экранирования = слайдер «Отправить». "
+                                 "Ноты (rho/r) хранятся только в твоём "
+                                 "wallet notes.json. Трата ноты раскрывает "
+                                 "её сумму и связывает с тратой (честный "
+                                 "no-zk Tier 2). После экранирования/раскрытия "
+                                 "дождись блока (майнер должен смайнить).",
+                 text_color=DIM, font=("Consolas", 10), wraplength=900,
+                 justify="left").pack(anchor="w", padx=20, pady=(0, 12))
 
     # ============================ MINING PAGE ==================================
     mf = page_mining
