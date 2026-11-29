@@ -127,10 +127,34 @@ def reveal(url, wallet, note):
     return http_json(url + "/api/tx", tx, timeout=15)["accepted"]
 
 
+import random as _random
+
+
+def _random_split(amount: int, min_parts: int = 2, max_parts: int = 5) -> list:
+    """Split amount into random parts that sum exactly to amount.
+    Breaks the 1:1 link between "total shielded" and "individual notes" —
+    observers see N opaque commits, not one note of the full amount."""
+    if amount < min_parts:
+        return [amount]  # too small to split
+    n = _random.randint(min_parts, max_parts)
+    if amount < n:
+        n = amount
+    # generate n-1 cut points, sort, diff = parts
+    cuts = sorted(_random.sample(range(1, amount), min(n - 1, amount - 1)))
+    parts = [b - a for a, b in zip([0] + cuts, cuts + [amount])]
+    return [p for p in parts if p > 0] or [amount]
+
+
 def private_transfer(url, wallet, recipient_vk_hex, amount):
     """Alice creates a note locked to BOB's key. The chain sees an opaque
-    commit — no link between Alice's wallet and Bob's identity.
-    Returns the opening payload to send to Bob out-of-band."""
+    commit — the recipient is hidden behind the hash. Returns the opening
+    payload to send to Bob out-of-band.
+
+    HONEST LIMITS (no-zk, crypto.md §4.8):
+    - The amount IS visible by subtraction (transparent in − change out)
+    - Alice is linked to the note creation (transparent input)
+    - The opening reveals everything at spend time
+    - Full privacy requires Tier 3 (zk-SNARKs) — roadmap item"""
     if amount <= 0:
         raise ValueError("Выберите сумму больше нуля.")
     recipient_vk = bytes.fromhex(recipient_vk_hex)
@@ -147,43 +171,52 @@ def private_transfer(url, wallet, recipient_vk_hex, amount):
             break
     if total < amount:
         raise ValueError(f"Доступно {total} VC, нужно {amount} VC.")
-    rho = secrets.token_bytes(32)
-    r = secrets.token_bytes(32)
-    note_commit = hashlib.blake2b(
-        b"vice-note" + recipient_vk + amount.to_bytes(8, "little") + rho + r,
-        digest_size=32).hexdigest()
-    outputs = [
-        {"commit": note_commit, "amount": 0, "note_commit": note_commit},
-    ]
+    # random split: break the total into unpredictable denominations
+    # observers see N opaque commits — cannot determine individual amounts
+    parts = _random_split(amount, min_parts=2, max_parts=5)
+    outputs = []
+    openings = []
+    for part in parts:
+        rho = secrets.token_bytes(32)
+        r = secrets.token_bytes(32)
+        note_commit = hashlib.blake2b(
+            b"vice-note" + recipient_vk + part.to_bytes(8, "little") + rho + r,
+            digest_size=32).hexdigest()
+        outputs.append({"commit": note_commit, "amount": 0,
+                        "note_commit": note_commit})
+        openings.append({
+            "note_commit": note_commit,
+            "vk_hex": recipient_vk_hex,
+            "amount": part,
+            "rho_hex": rho.hex(),
+            "r_hex": r.hex(),
+        })
     if total - amount > 0:
         outputs.append({"commit": owner, "amount": total - amount})
     txid, tx = signed_transaction(url, wallet, inputs, outputs)
-    # persist our copy (we know the opening but can't spend it)
-    wallet_core.add_note(note_commit, wallet["vk"].hex(), amount,
-                         rho.hex(), r.hex(), txid)
-    wallet_core.mark_note_spent(note_commit)  # we can't spend it (not our key)
     opening = {
         "protocol": "vice-private-v1",
-        "note_commit": note_commit,
-        "vk_hex": recipient_vk_hex,
-        "amount": amount,
-        "rho_hex": rho.hex(),
-        "r_hex": r.hex(),
         "funding_txid": txid,
+        "notes": openings,
     }
     accepted = http_json(url + "/api/tx", tx, timeout=15)["accepted"]
     return accepted, opening
 
 
-def import_note(opening: dict) -> str:
-    """Bob imports the received opening into his wallet notes.json."""
-    required = ["note_commit", "vk_hex", "amount", "rho_hex", "r_hex"]
-    for field in required:
-        if field not in opening:
-            raise ValueError(f"opening missing field: {field}")
+def import_note(opening: dict) -> list:
+    """Bob imports the received opening(s) into his wallet notes.json.
+    Supports both single-note (legacy) and multi-note (random split)."""
     if opening.get("protocol") != "vice-private-v1":
         raise ValueError("wrong protocol version")
+    if "notes" in opening:
+        # multi-note format (random split)
+        for note in opening["notes"]:
+            wallet_core.add_note(
+                note["note_commit"], note["vk_hex"], note["amount"],
+                note["rho_hex"], note["r_hex"])
+        return [n["note_commit"] for n in opening["notes"]]
+    # legacy single-note format
     wallet_core.add_note(
         opening["note_commit"], opening["vk_hex"], opening["amount"],
         opening["rho_hex"], opening["r_hex"])
-    return opening["note_commit"]
+    return [opening["note_commit"]]
