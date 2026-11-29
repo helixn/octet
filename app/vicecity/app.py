@@ -4,7 +4,6 @@ Design: sidebar navigation, neon-vice cards, sliders for every numeric
 parameter. Run:            python -m app.vicecity.app
 Headless test:             python -m app.vicecity.app --selftest
 """
-import json
 import queue
 import tkinter as tk
 import os
@@ -12,7 +11,7 @@ import subprocess
 import sys
 import threading
 import time
-import urllib.request
+from urllib.error import HTTPError
 from pathlib import Path
 
 if getattr(sys, "frozen", False):          # PyInstaller
@@ -30,6 +29,7 @@ else:
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling modules
 
 import customtkinter as ctk
+import coast_ui
 
 from coast_ui import CoastIntro, Panorama, blend, glyph
 
@@ -202,6 +202,7 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
     import art as _art
     import theme as theme_mod
     import wallet_core
+    import transfers
     import mining_core
     import gpu_miner as gm
     import pool as pool_mod
@@ -375,66 +376,46 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
                              height=20, font=("Consolas", 10))
     copy_info.pack(anchor="w")
 
-    def ensure_node() -> bool:
-        """Auto-start vicd if unreachable. Returns True when ready."""
-        try:
-            gm.http_json(node_url.get() + "/api/info", timeout=3)
-            return True
-        except Exception:
-            pass
-        # try starting it
-        if getattr(sys, "frozen", False):
-            exe = Path(sys.executable).resolve().parent / "vicd.exe"
-        else:
-            exe = Path(__file__).resolve().parents[2] / "node" / "target" / "release" / "vicd.exe"
-        if not exe.exists():
-            priv_info.configure(text="✗ vicd.exe не найден рядом с кошельком",
-                                text_color=RED)
-            return False
-        node_state["p"] = subprocess.Popen(
-            [str(exe), "--datadir", str(APPDATA_DIR / "node"),
-             "--rpc-port", "9332", "--p2p-port", "9333"],
-            creationflags=subprocess.CREATE_NO_WINDOW)
-        for _ in range(20):
-            time.sleep(0.5)
-            try:
-                gm.http_json(node_url.get() + "/api/info", timeout=3)
-                return True
-            except Exception:
-                continue
-        return False
+    balance_revision = 0
 
     def refresh_balance():
-        commit, url = wallet_commit(), node_url.get()
+        nonlocal balance_revision
+        balance_revision += 1
+        revision = balance_revision
+        commit, url, vk = wallet_commit(), node_url.get(), holder["w"]["vk"].hex()
         balance_result = queue.Queue()
         def fetch():
             try:
-                info = gm.http_json(url + "/api/info", timeout=4)
-                bal = gm.http_json(url + "/api/balance?commit=" + commit, timeout=4)
-                balance_result.put((bal["balance"], info["height"]))
-            except Exception:
-                balance_result.put(None)
-        def apply():
+                height = gm.http_json(url + "/api/info", timeout=4)["height"]
+                balance = gm.http_json(url + "/api/balance?commit=" + commit, timeout=4)["balance"]
+            except (OSError, ValueError, KeyError):
+                balance_result.put((None, None, None))
+                return
             try:
-                result = balance_result.get_nowait()
+                inventory = transfers.note_inventory(url, vk)
+            except (OSError, ValueError, KeyError):
+                inventory = None
+            balance_result.put((balance, height, inventory))
+        def apply():
+            if revision != balance_revision or commit != wallet_commit() or url != node_url.get():
+                return
+            try:
+                balance, height, inventory = balance_result.get_nowait()
             except queue.Empty:
                 root.after(80, apply)
                 return
-            if commit != wallet_commit() or url != node_url.get():
-                return
-            if result is None:
+            if balance is None:
                 bal_var.set("— VC")
                 bal_sub.configure(text="Нода недоступна", text_color=DIM)
             else:
-                balance, height = result
                 bal_var.set(f"{balance:,} VC".replace(",", " "))
                 bal_sub.configure(text=f"Блок {height}", text_color=GREEN)
-                set_priv_limit(balance)
                 limit = max(1, int(balance))
                 selected = min(int(send_slider.get()), int(balance))
                 send_slider.configure(to=limit, number_of_steps=limit)
                 send_slider.set(selected)
                 send_amount_var.set(str(selected))
+            display_notes(inventory)
         threading.Thread(target=fetch, daemon=True).start()
         apply()
 
@@ -445,6 +426,8 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
         addr_var.set(holder["w"]["address"])
         qr_label.configure(image=qr_image())
         bal_var.set("— VC")
+        display_notes(None)
+        send_info.configure(text="")
         copy_info.configure(text="Кошелёк обновлён", text_color=GREEN)
 
     def save_cold(cold):
@@ -606,316 +589,120 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
                   border_color=BORDER).pack(side="left", padx=8)
 
     # ------------------------ send ---------------------------------------------
-    from dilithium_py.ml_dsa import ML_DSA_65 as _py_dsa
     send_card = card(wf)
     send_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(send_card, text="Перевод VC",
-                 text_color=TEXT, font=("Segoe UI Semibold", 17)).pack(
-        anchor="w", padx=20, pady=(12, 0))
-    ctk.CTkLabel(send_card, text="Код получателя (commit)",
-                 text_color=DIM).pack(anchor="w", padx=20, pady=(4, 0))
+    ctk.CTkLabel(send_card, text="Перевод VC", text_color=TEXT,
+                 font=("Segoe UI Semibold", 17)).pack(anchor="w", padx=20, pady=(12, 0))
+    ctk.CTkLabel(send_card, text="Код получателя (только для отправки)", text_color=DIM
+                 ).pack(anchor="w", padx=20, pady=(4, 0))
     to_commit = ctk.StringVar()
-    ctk.CTkEntry(send_card, textvariable=to_commit, width=660,
-                 font=("Consolas", 12), fg_color=PANEL2,
-                 border_color=BORDER).pack(anchor="w", padx=20, pady=4)
+    ctk.CTkEntry(send_card, textvariable=to_commit, font=("Consolas", 12),
+                 fg_color=PANEL2, border_color=BORDER).pack(fill="x", padx=20, pady=4)
     send_row, send_amount_var, send_slider = slider_row(
-        send_card, "Сумма VC:", 0, 1, 0, width=240)  # to=1 until balance known
+        send_card, "Сумма, VC", 0, 1, 0, width=210, fmt=lambda v: str(int(v)))
     send_row.pack(fill="x", padx=20, pady=6)
+    ctk.CTkLabel(send_card, text="Экранирование создаёт ноту на выбранную сумму. "
+                 "Раскрытие возвращает одну ноту целиком на ваш баланс.",
+                 text_color=DIM, font=("Segoe UI", 12), wraplength=520, justify="left"
+                 ).pack(anchor="w", padx=20, pady=(0, 6))
 
-    ctk.CTkLabel(send_card, text="Прозрачный перевод · Подпись ML-DSA-65 на этом устройстве",
-                 text_color=DIM, font=("Segoe UI", 12)).pack(
-        anchor="w", padx=20, pady=(0, 8))
+    busy = False
+    next_note = None
+    def controls():
+        state = "disabled" if busy else "normal"
+        send_btn.configure(state=state)
+        shield_btn.configure(state=state)
+        reveal_btn.configure(state="normal" if next_note and not busy else "disabled",
+                             text=f"Раскрыть {next_note['amount']} VC" if next_note else "Раскрыть")
 
-    def do_send():
-        try:
-            dst = to_commit.get().strip()
-            if len(dst) != 64:
-                send_info.configure(text="✗ commit получателя = 64 hex-символа")
-                return
-            all_utxos = gm.http_json(node_url.get() + "/api/utxos?commit="
-                                     + commit_hex, timeout=5)["utxos"]
-            if not all_utxos:
-                send_info.configure(text="✗ нет средств (нода офлайн?)")
-                return
-            amount = int(float(send_amount_var.get()))
-            # largest-first until covered, capped at 50 inputs (block size)
-            utxos = sorted(all_utxos, key=lambda u: -u["amount"])[:50]
-            total = sum(u["amount"] for u in utxos)
-            if total < amount:
-                send_info.configure(text=f"✗ крупные UTXO не покрывают "
-                                         f"{amount} (всего {total})")
-                return
-            amount = int(float(send_amount_var.get()))
-            if amount <= 0 or amount > total:
-                send_info.configure(text=f"✗ сумма вне диапазона 0…{total}")
-                return
-            inputs = [{"prev_txid": u["prev_txid"],
-                       "out_index": u["out_index"]} for u in utxos]
-            outputs = [{"commit": dst, "amount": amount}]
-            if total - amount > 0:
-                outputs.append({"commit": commit_hex,
-                                "amount": total - amount})
-            built = gm.http_json(node_url.get() + "/api/tx_unsigned",
-                                 {"inputs": inputs, "outputs": outputs},
-                                 timeout=10)
-            tx = json.loads(built["tx"])
-            txid_bytes = bytes.fromhex(built["txid"])
-            sk_bytes = bytes.fromhex(holder["w"]["sk_hex"])
-            sig = _py_dsa.sign(sk_bytes, txid_bytes)
-            for inp in tx["inputs"]:
-                # serde Vec<u8> wants byte ARRAYS, not hex strings
-                inp["vk"] = list(bytes.fromhex(holder["w"]["vk_hex"]))
-                inp["sig"] = list(sig)
-            res = gm.http_json(node_url.get() + "/api/tx", tx, timeout=15)
-            if "accepted" in res:
-                send_info.configure(text=f"✓ отправлено {amount} VC · "
-                                         f"tx {res['accepted'][:12]}…")
-                root.after(300, refresh_balance)
-            else:
-                send_info.configure(text=f"✗ отклонено: {res.get('error')}")
-        except Exception as e:
-            send_info.configure(text=f"✗ {e.__class__.__name__}: {e}")
+    def display_notes(inventory):
+        nonlocal next_note
+        next_note = None
+        if inventory is None:
+            notes_lbl.configure(text="Статус нот недоступен. Проверьте подключение к ноде.",
+                                text_color=DIM)
+        else:
+            totals = {"available": 0, "shielding": 0, "unshielding": 0, "unconfirmed": 0}
+            for state, note in inventory:
+                totals[state] += note["amount"]
+                if state == "available" and next_note is None:
+                    next_note = note
+            parts = [f"Доступно к раскрытию: {totals['available']} VC"]
+            for state, label in (("shielding", "Экранирование в очереди"),
+                                 ("unshielding", "Раскрытие в очереди"),
+                                 ("unconfirmed", "Нет подтверждения этой ноды")):
+                if totals[state]:
+                    parts.append(f"{label}: {totals[state]} VC")
+            notes_lbl.configure(text="   ·   ".join(parts), text_color=CYAN if next_note else DIM)
+        controls()
 
-    ctk.CTkButton(send_card, text="Отправить VC", command=do_send,
-                  fg_color=PINK, hover_color=PINK_DARK, text_color="#140B22",
-                  font=("Segoe UI", 14, "bold"), height=42, width=200).pack(
-        anchor="w", padx=20, pady=(2, 4))
+    def submit(action):
+        nonlocal busy, next_note, balance_revision
+        if busy or (action == "reveal" and next_note is None):
+            return
+        wallet, url = holder["w"], node_url.get()
+        amount, dest, note = int(send_amount_var.get()), to_commit.get().strip(), next_note
+        busy = True
+        balance_revision += 1
+        controls()
+        send_info.configure(text="Проверяем и отправляем транзакцию…", text_color=DIM)
+        result = queue.Queue()
+
+        def work():
+            try:
+                if action == "reveal":
+                    txid = transfers.reveal(url, wallet, note)
+                    label = f"Раскрытие {note['amount']} VC"
+                else:
+                    txid = transfers.transfer(url, wallet, amount, dest if action == "send" else None)
+                    label = ("Перевод" if action == "send" else "Экранирование") + f" {amount} VC"
+                result.put((f"{label} в очереди ноды. Ждём блок · {txid[:12]}…", GREEN))
+            except HTTPError as error:
+                result.put((f"Нода отклонила запрос (HTTP {error.code}). Обновите баланс.", RED))
+            except (ValueError, OSError, KeyError) as error:
+                message = (str(error) if type(error) is ValueError else
+                           "Не удалось проверить результат операции. Проверьте ноду и баланс.")
+                result.put((message, RED))
+            except Exception as error:
+                result.put((f"Ошибка кошелька ({type(error).__name__}). Проверьте баланс.", RED))
+
+        def finish():
+            nonlocal busy, next_note
+            try:
+                message, color = result.get_nowait()
+            except queue.Empty:
+                root.after(60, finish)
+                return
+            busy = False
+            next_note = None
+            controls()
+            if wallet is holder["w"] and url == node_url.get():
+                send_info.configure(text=message, text_color=color)
+            refresh_balance()
+
+        threading.Thread(target=work, daemon=True).start()
+        finish()
+
+    actions = ctk.CTkFrame(send_card, fg_color="transparent")
+    actions.pack(fill="x", padx=20, pady=(4, 6))
+    send_btn = ctk.CTkButton(actions, text="Отправить VC", command=lambda: submit("send"),
+                             fg_color=PINK, hover_color=PINK_DARK, text_color="#140B22",
+                             font=("Segoe UI", 14, "bold"), height=40, width=135)
+    shield_btn = ctk.CTkButton(actions, text="Экранировать", command=lambda: submit("shield"),
+                               fg_color=PANEL2, hover_color=BORDER, border_color=BORDER,
+                               border_width=1, text_color=TEXT, height=40, width=133)
+    reveal_btn = ctk.CTkButton(actions, text="Раскрыть", command=lambda: submit("reveal"),
+                               fg_color=PANEL2, hover_color=BORDER, border_color=BORDER,
+                               border_width=1, text_color=CYAN, height=40, width=138,
+                               state="disabled")
+    for col, button in enumerate((send_btn, shield_btn, reveal_btn)):
+        button.grid(row=0, column=col, sticky="ew", padx=(0, 7 if col < 2 else 0))
+    notes_lbl = ctk.CTkLabel(send_card, text="Проверяем ноты…", text_color=DIM,
+                             font=("Segoe UI", 12), wraplength=480, justify="left")
+    notes_lbl.pack(anchor="w", padx=20)
     send_info = ctk.CTkLabel(send_card, text="", height=18, text_color=TEXT,
                              font=("Segoe UI", 12), wraplength=480, justify="left")
-    send_info.pack(anchor="w", padx=20, pady=(0, 6))
-
-    # ------------------------ private mode (Tier 2) ----------------------------
-    import secrets as _secrets
-    priv_card = card(wf)
-    priv_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(priv_card, text="🔒 ПРИВАТНЫЙ РЕЖИМ (Tier 2 · ноты)",
-                 text_color=CYAN, font=("Consolas", 12, "bold")).pack(
-        anchor="w", padx=20, pady=(12, 0))
-    notes_lbl = ctk.CTkLabel(priv_card, text="ноты: …", text_color=GOLD,
-                             font=("Consolas", 13, "bold"))
-    notes_lbl.pack(anchor="w", padx=20, pady=2)
-
-    def refresh_notes():
-        # reconcile: a note whose nullifier is burned on-chain is spent
-        try:
-            for n in wallet_core.unspent_notes():
-                nf = hashlib.blake2b(
-                    b"vice-nullifier" + bytes.fromhex(n["rho_hex"]) +
-                    bytes.fromhex(n["commit_hex"]), digest_size=32).hexdigest()
-                r = gm.http_json(node_url.get() + f"/api/nullifier_spent?nf={nf}",
-                                 timeout=3)
-                if r["spent"]:
-                    wallet_core.mark_note_spent(n["commit_hex"])
-        except Exception:
-            pass
-        notes = wallet_core.unspent_notes()
-        total = sum(n["amount"] for n in notes)
-        notes_lbl.configure(text=f"нот: {len(notes)} · "
-                                 f"приватный баланс: {total} VC")
-
-    def _new_note_commit(amount):
-        rho = _secrets.token_bytes(32)
-        r = _secrets.token_bytes(32)
-        vk = bytes.fromhex(holder["w"]["vk_hex"])
-        commit = hashlib.blake2b(b"vice-note" + vk + amount.to_bytes(8, "little")
-                                 + rho + r, digest_size=32).hexdigest()
-        return commit, rho.hex(), r.hex()
-
-    def shield():
-        btn_shield.configure(state="disabled", text="⏳ …")
-        btn_unshield.configure(state="disabled")
-        priv_info.configure(text="проверяю ноду…", text_color=CYAN)
-        try:
-            if not ensure_node():
-                priv_info.configure(text="✗ нода не запустилась — запусти на "
-                                         "вкладке 🌐 Нода", text_color=RED)
-                return
-            _update_priv_max()
-            _shield_inner()
-        finally:
-            btn_shield.configure(state="normal", text="🔒 Экранировать")
-            btn_unshield.configure(state="normal")
-
-    def _shield_inner():
-        amount = int(float(priv_amount_var.get()))
-        if amount <= 0:
-            priv_info.configure(text="✗ задай сумму слайдером", text_color=RED)
-            return
-        try:
-            all_utxos = gm.http_json(node_url.get() + "/api/utxos?commit="
-                                     + commit_hex, timeout=5)["utxos"]
-            utxos = sorted(all_utxos, key=lambda u: -u["amount"])[:50]
-            total = sum(u["amount"] for u in utxos)
-            if total < amount:
-                priv_info.configure(
-                    text=f"✗ прозрачных средств {total} < {amount}",
-                    text_color=RED)
-                return
-            commit, rho_hex, r_hex = _new_note_commit(amount)
-            inputs = [{"prev_txid": u["prev_txid"],
-                       "out_index": u["out_index"]} for u in utxos]
-            outputs = [{"commit": commit_hex, "amount": amount,
-                        "note_commit": commit}]
-            if total - amount > 0:
-                outputs.append({"commit": commit_hex,
-                                "amount": total - amount})
-            built = gm.http_json(node_url.get() + "/api/tx_unsigned",
-                                 {"inputs": inputs, "outputs": outputs},
-                                 timeout=10)
-            tx = json.loads(built["tx"])
-            txid_bytes = bytes.fromhex(built["txid"])
-            sk_bytes = bytes.fromhex(holder["w"]["sk_hex"])
-            sig = _py_dsa.sign(sk_bytes, txid_bytes)
-            for inp in tx["inputs"]:
-                inp["vk"] = list(bytes.fromhex(holder["w"]["vk_hex"]))
-                inp["sig"] = list(sig)
-            res = gm.http_json(node_url.get() + "/api/tx", tx, timeout=15)
-            if "accepted" in res:
-                wallet_core.add_note(commit, holder["w"]["vk_hex"], amount,
-                                     rho_hex, r_hex)
-                refresh_notes()
-                root.after(300, refresh_balance)
-                priv_info.configure(
-                    text=f"🔒 {amount} VC → нота в mempool, жди блок (~1 мин)"
-                         " — баланс уйдёт из прозрачных", text_color=GREEN)
-            else:
-                priv_info.configure(text=f"✗ отклонено: {res.get('error')}",
-                                    text_color=RED)
-        except Exception as e:
-            priv_info.configure(text=f"✗ {e.__class__.__name__}: {e}",
-                                text_color=RED)
-
-    def unshield():
-        if not ensure_node():
-            priv_info.configure(text="✗ нода не запустилась — запусти на "
-                                     "вкладке 🌐 Нода", text_color=RED)
-            return
-        _unshield_inner()
-
-    def _unshield_inner():
-        notes = wallet_core.unspent_notes()
-        if not notes:
-            priv_info.configure(text="✗ нет нот для раскрытия",
-                                text_color=RED)
-            return
-        n = None
-        pinfo = None
-        for cand in notes:
-            try:
-                pinfo = gm.http_json(node_url.get() + "/api/note_path?commit="
-                                     + cand["commit_hex"], timeout=5)
-                n = cand
-                break
-            except Exception:
-                continue
-        if n is None:
-            priv_info.configure(text="✗ нет смайненных нот (экранируй и "
-                                     "дождись блока)", text_color=RED)
-            return
-        try:
-            built = gm.http_json(node_url.get() + "/api/tx_unsigned", {
-                "inputs": [{
-                    "prev_txid": hashlib.blake2b(
-                        b"vice-nullifier" +
-                        bytes.fromhex(n["rho_hex"]) +
-                        bytes.fromhex(n["commit_hex"]),
-                        digest_size=32).hexdigest(),
-                    "out_index": 0,
-                    "note_spend": {
-                        "vk": n["vk_hex"], "amount": n["amount"],
-                        "rho": n["rho_hex"], "r": n["r_hex"],
-                        "index": pinfo["index"], "path": pinfo["path"],
-                    },
-                }],
-                "outputs": [{"commit": commit_hex, "amount": n["amount"]}],
-            }, timeout=10)
-            tx = json.loads(built["tx"])
-            txid_bytes = bytes.fromhex(built["txid"])
-            sk_bytes = bytes.fromhex(holder["w"]["sk_hex"])
-            sig = _py_dsa.sign(sk_bytes, txid_bytes)
-            tx["inputs"][0]["vk"] = list(bytes.fromhex(n["vk_hex"]))
-            tx["inputs"][0]["sig"] = list(sig)
-            res = gm.http_json(node_url.get() + "/api/tx", tx, timeout=15)
-            if "accepted" in res:
-                wallet_core.mark_note_spent(n["commit_hex"])  # горит в блоке
-                refresh_notes()
-                root.after(300, refresh_balance)
-                priv_info.configure(
-                    text=f"🔓 {n['amount']} VC раскрыто — транзакция в "
-                         f"mempool, жди блок (~1 мин)", text_color=GREEN)
-            else:
-                priv_info.configure(text=f"✗ отклонено: {res.get('error')}",
-                                    text_color=RED)
-        except Exception as e:
-            priv_info.configure(text=f"✗ {e.__class__.__name__}: {e}",
-                                text_color=RED)
-
-    priv_amount_row, priv_amount_var, priv_slider = slider_row(
-        priv_card, "Сумма, VC:", 0, 1, 0, width=220)
-    priv_amount_row.pack(fill="x", padx=20, pady=4)
-
-    def _update_priv_max():
-        try:
-            bal = gm.http_json(node_url.get() + "/api/balance?commit="
-                               + commit_hex, timeout=3)["balance"]
-            set_priv_limit(bal)
-        except Exception:
-            pass
-
-    def set_priv_limit(bal):
-        priv_slider.configure(to=max(1, bal), number_of_steps=max(1, bal))
-        priv_slider.set(min(bal, 10_000_000))
-        priv_amount_var.set(str(min(bal, 10_000_000)))
-
-    priv_row = ctk.CTkFrame(priv_card, fg_color="transparent")
-    priv_row.pack(pady=(4, 6))
-    priv_mode = {"mode": None}
-
-    def _set_active(mode):
-        priv_mode["mode"] = mode
-        if mode == "shield":
-            btn_shield.configure(fg_color=CYAN, text_color="#0b0a18",
-                                 font=("Segoe UI", 14, "bold"))
-            btn_unshield.configure(fg_color=PANEL2, text_color=DIM,
-                                   font=("Segoe UI", 14))
-        else:
-            btn_unshield.configure(fg_color=CYAN, text_color="#0b0a18",
-                                   font=("Segoe UI", 14, "bold"))
-            btn_shield.configure(fg_color=PANEL2, text_color=DIM,
-                                 font=("Segoe UI", 14))
-
-    def _run_priv():
-        if priv_mode["mode"] == "shield":
-            priv_info.configure(text="🔒 экранирую…", text_color=CYAN)
-            _shield_inner()
-        elif priv_mode["mode"] == "unshield":
-            priv_info.configure(text="🔓 раскрываю…", text_color=CYAN)
-            _unshield_inner()
-
-    btn_shield = ctk.CTkButton(priv_row, text="🔒 Экранировать",
-                               command=lambda: (_set_active("shield"),
-                                                _run_priv()),
-                               fg_color=PANEL2, hover_color=BORDER, text_color=DIM,
-                               height=40, width=170, corner_radius=8)
-    btn_shield.pack(side="left", padx=6)
-    btn_unshield = ctk.CTkButton(priv_row, text="🔓 Раскрыть",
-                                 command=lambda: (_set_active("unshield"),
-                                                  _run_priv()),
-                                 fg_color=PANEL2, hover_color=BORDER, text_color=DIM,
-                                 height=40, width=170, corner_radius=8)
-    btn_unshield.pack(side="left", padx=6)
-    priv_info = ctk.CTkLabel(priv_card, text="Выберите действие для указанной суммы.",
-                             text_color=DIM, font=("Consolas", 11),
-                             wraplength=900, justify="left")
-    priv_info.pack(anchor="w", padx=20, pady=(0, 6))
-    ctk.CTkLabel(priv_card, text="Сумма экранирования = слайдер «Отправить». "
-                                 "Ноты (rho/r) хранятся только в твоём "
-                                 "wallet notes.json. Трата ноты раскрывает "
-                                 "её сумму и связывает с тратой (честный "
-                                 "no-zk Tier 2). После экранирования/раскрытия "
-                                 "дождись блока (майнер должен смайнить).",
-                 text_color=DIM, font=("Consolas", 10), wraplength=900,
-                 justify="left").pack(anchor="w", padx=20, pady=(0, 12))
+    send_info.pack(anchor="w", padx=20, pady=(0, 8))
 
     # ============================ MINING PAGE ==================================
     mf = page_mining
@@ -1082,22 +869,30 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
     node_pill = status_pill(nf)
     node_pill.pack(anchor="w", padx=8, pady=4)
 
+    last_chain_state = object()
+
     def poll_node():
         url = node_url.get()
         status = queue.Queue()
         def fetch():
             try:
-                status.put(gm.http_json(url + "/api/info", timeout=3)["height"])
+                status.put(gm.http_json(url + "/api/info", timeout=3))
             except Exception:
                 status.put(None)
         def apply():
+            nonlocal last_chain_state
             try:
-                height = status.get_nowait()
+                info = status.get_nowait()
             except queue.Empty:
                 root.after(100, apply)
                 return
             if url == node_url.get():
-                online = height is not None
+                online = info is not None
+                height = info["height"] if online else None
+                chain_state = (url, height, info.get("tip"), info.get("mempool")) if online else None
+                if chain_state != last_chain_state:
+                    last_chain_state = chain_state
+                    refresh_balance()
                 short = "●  Нода онлайн" if online else "●  Нода офлайн"
                 network_badge.configure(text=short, text_color=GREEN if online else DIM)
                 node_pill.configure(text=f"{short} · {height}" if online else short,
@@ -1440,10 +1235,8 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
     show(first_page)
 
     def on_open():
-        refresh_balance()
         poll_node()
         refresh_pool_stats()
-        root.after_idle(refresh_notes)
 
     return on_open
 

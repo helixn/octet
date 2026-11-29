@@ -6,7 +6,9 @@ Brand rename Octet->Vice City changes only the HRP: oct1 -> vc1.
 import hashlib
 import json
 import os
+import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from mnemonic import Mnemonic
@@ -201,27 +203,62 @@ def load_notes() -> list[dict]:
 
 def save_notes(notes: list[dict]) -> None:
     WALLET_DIR.mkdir(parents=True, exist_ok=True)
-    notes_file().write_text(
-        json.dumps({"notes": notes}, indent=2), encoding="utf-8")
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=WALLET_DIR,
+                                     delete=False) as temp:
+        path = Path(temp.name)
+        try:
+            json.dump({"notes": notes}, temp, indent=2)
+            temp.flush()
+            os.fsync(temp.fileno())
+        except BaseException:
+            temp.close()
+            path.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(path, notes_file())
+    finally:
+        path.unlink(missing_ok=True)
+
+
+@contextmanager
+def _note_write_lock():
+    WALLET_DIR.mkdir(parents=True, exist_ok=True)
+    with (WALLET_DIR / "notes.lock").open("a+b") as lock:
+        lock.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield  # Closing the handle releases the lock, including on error.
 
 
 def add_note(commit_hex: str, vk_hex: str, amount: int,
-             rho_hex: str, r_hex: str) -> None:
-    notes = load_notes()
-    if any(n["commit_hex"] == commit_hex for n in notes):
-        return
-    notes.append({"commit_hex": commit_hex, "vk_hex": vk_hex,
-                  "amount": amount, "rho_hex": rho_hex, "r_hex": r_hex,
-                  "spent": False})
-    save_notes(notes)
+             rho_hex: str, r_hex: str, funding_txid: str = "") -> None:
+    with _note_write_lock():
+        notes = load_notes()
+        if any(n["commit_hex"] == commit_hex for n in notes):
+            return
+        notes.append({"commit_hex": commit_hex, "vk_hex": vk_hex,
+                      "amount": amount, "rho_hex": rho_hex, "r_hex": r_hex,
+                      "spent": False, "funding_txid": funding_txid})
+        save_notes(notes)
+
+
+def update_note(commit_hex: str, **fields) -> None:
+    with _note_write_lock():
+        notes = load_notes()
+        for note in notes:
+            if note["commit_hex"] == commit_hex:
+                note.update(fields)
+                save_notes(notes)
+                return
+        raise ValueError("Запись ноты отсутствует в кошельке.")
 
 
 def mark_note_spent(commit_hex: str) -> None:
-    notes = load_notes()
-    for n in notes:
-        if n["commit_hex"] == commit_hex:
-            n["spent"] = True
-    save_notes(notes)
+    update_note(commit_hex, spent=True)
 
 
 def unspent_notes() -> list[dict]:

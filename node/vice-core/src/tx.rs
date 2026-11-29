@@ -48,8 +48,10 @@ pub struct TxIn {
 pub struct TxOut {
     pub commit: String, // hex of BLAKE2b-256(vk) — transparent lock
     pub amount: u64,
-    /// Tier 2 note output: Some(hex note_commit) — locked to whoever holds
-    /// the opening (rho, r). Amount stays public (honest no-zk Tier 2).
+    /// Tier 2 note output: Some(hex note_commit) — the commit field MUST be
+    /// the note_commit (not a transparent commit) to avoid linking the note
+    /// to a sender. Amount is public at creation (no-zk limit), hidden in
+    /// the commit hash. The opening reveals it at spend.
     #[serde(default)]
     pub note_commit: Option<String>,
 }
@@ -440,7 +442,9 @@ pub fn validate_block(
                     c.copy_from_slice(&commit32);
                     tree.push(c);
                 }
-                continue; // note outputs live in the tree, not the UTXO map
+                // note output: the commit field carries the NOTE commit,
+                // not a transparent commit — no sender leak
+                continue;
             }
             next.insert((hex::encode(txid), out_idx as u32),
                         (out.commit.clone(), out.amount));

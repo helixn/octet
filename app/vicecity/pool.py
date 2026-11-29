@@ -47,6 +47,7 @@ class PoolState:
         self.fee_commit = fee_commit
         self.fee_percent = fee_percent
         self.fee_debt = 0.0            # fractional VC, accumulates
+        self.last_subsidy = 10         # from the last fetched job
         self.fee_paid_total = 0        # whole VC collected so far
         self.lock = threading.Lock()
         self.shares: dict[str, int] = {}
@@ -65,15 +66,13 @@ class PoolState:
                + (f"&fee_commit={fee_commit}&fee_amount={fee_amount}"
                   if fee_commit else ""))
         job = _get(url)
+        self.last_subsidy = job.get("subsidy", 10)
         with self.lock:
             if fee_amount:
                 self.fee_debt -= fee_amount
                 self.fee_paid_total += fee_amount
-        subsidy = job.get("subsidy", 0)
-        with self.lock:
-            # accumulate the fee for THIS block (found or abandoned — the
-            # job was served with the split, so debt tracks it either way)
-            self.fee_debt += subsidy * self.fee_percent / 100.0
+        # fee debt is NOT accumulated here — only on successful submit
+        # (otherwise polling miners inflate the debt without mining)
         job["pool"] = self.pool_name
         return job
 
