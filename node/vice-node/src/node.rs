@@ -495,7 +495,6 @@ impl NodeState {
     pub fn note_path_for(&self, commit_hex: &str) -> Option<(usize, Vec<[u8; 32]>)> {
         let mut c = [0u8; 32];
         c.copy_from_slice(&hex::decode(commit_hex).ok()?);
-        eprintln!("note_path_for: tree leaves approx, scanning blocks...");
         // walk leaves: the tree stores only commits; index = position
         // (the tree exposes leaves indirectly — recompute by scanning the chain)
         let mut idx = None;

@@ -125,3 +125,65 @@ def reveal(url, wallet, note):
     txid, tx = signed_transaction(url, wallet, inputs, [{"commit": owner, "amount": note["amount"]}])
     wallet_core.update_note(note["commit_hex"], spend_txid=txid)
     return http_json(url + "/api/tx", tx, timeout=15)["accepted"]
+
+
+def private_transfer(url, wallet, recipient_vk_hex, amount):
+    """Alice creates a note locked to BOB's key. The chain sees an opaque
+    commit — no link between Alice's wallet and Bob's identity.
+    Returns the opening payload to send to Bob out-of-band."""
+    if amount <= 0:
+        raise ValueError("Выберите сумму больше нуля.")
+    recipient_vk = bytes.fromhex(recipient_vk_hex)
+    if len(recipient_vk) != 1952:
+        raise ValueError("recipient_vk must be 1952 bytes (ML-DSA-65 vk)")
+    owner = hashlib.blake2b(wallet["vk"], digest_size=32).hexdigest()
+    coins = http_json(url + "/api/utxos?commit=" + owner, timeout=5)["utxos"]
+    total = 0
+    inputs = []
+    for coin in sorted(coins, key=lambda u: u["amount"], reverse=True)[:50]:
+        inputs.append({"prev_txid": coin["prev_txid"], "out_index": coin["out_index"]})
+        total += coin["amount"]
+        if total >= amount:
+            break
+    if total < amount:
+        raise ValueError(f"Доступно {total} VC, нужно {amount} VC.")
+    rho = secrets.token_bytes(32)
+    r = secrets.token_bytes(32)
+    note_commit = hashlib.blake2b(
+        b"vice-note" + recipient_vk + amount.to_bytes(8, "little") + rho + r,
+        digest_size=32).hexdigest()
+    outputs = [
+        {"commit": note_commit, "amount": 0, "note_commit": note_commit},
+    ]
+    if total - amount > 0:
+        outputs.append({"commit": owner, "amount": total - amount})
+    txid, tx = signed_transaction(url, wallet, inputs, outputs)
+    # persist our copy (we know the opening but can't spend it)
+    wallet_core.add_note(note_commit, wallet["vk"].hex(), amount,
+                         rho.hex(), r.hex(), txid)
+    wallet_core.mark_note_spent(note_commit)  # we can't spend it (not our key)
+    opening = {
+        "protocol": "vice-private-v1",
+        "note_commit": note_commit,
+        "vk_hex": recipient_vk_hex,
+        "amount": amount,
+        "rho_hex": rho.hex(),
+        "r_hex": r.hex(),
+        "funding_txid": txid,
+    }
+    accepted = http_json(url + "/api/tx", tx, timeout=15)["accepted"]
+    return accepted, opening
+
+
+def import_note(opening: dict) -> str:
+    """Bob imports the received opening into his wallet notes.json."""
+    required = ["note_commit", "vk_hex", "amount", "rho_hex", "r_hex"]
+    for field in required:
+        if field not in opening:
+            raise ValueError(f"opening missing field: {field}")
+    if opening.get("protocol") != "vice-private-v1":
+        raise ValueError("wrong protocol version")
+    wallet_core.add_note(
+        opening["note_commit"], opening["vk_hex"], opening["amount"],
+        opening["rho_hex"], opening["r_hex"])
+    return opening["note_commit"]
