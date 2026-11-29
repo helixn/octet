@@ -2,8 +2,8 @@
 
 > **v0.3 delta (2026-11-18):** genesis dataset lowered 8 GiB → **4 GiB**
 > (2^24 items × 256 B), cache 256 MiB → **128 MiB**; growth schedule
-> unchanged (+2 GiB/year): 6 GiB after year 1, 8 GiB after year 2, 10 GiB
-> after year 3. **Contract changes declared:** (1) the participation floor
+> unchanged (+0.5 GiB/year): 4.5 GiB after year 1, 5 GiB after year 2,
+> 6 GiB after year 4, 8 GiB after year 8. **Contract changes declared:** (1) the participation floor
 > drops to 6 GB-class GPUs at genesis — maximum launch fleet (P106-100,
 > GTX 1066, RTX 2060); (2) the botnet/ASIC floor is at its
 > LOWEST at genesis — the accepted price for a broad launch fleet, the
@@ -179,7 +179,7 @@ solo-style reward variance control.
   §10.2), but free-electricity botnets remain a real residual threat for
   a small network — mitigated by launch finality/checkpointing (§9.6),
   same as the rented-HBM2 threat |
-| Dataset growth as an ASIC bet | the +2 GiB/year public schedule raises
+| Dataset growth as an ASIC bet | the +0.5 GiB/year public schedule raises
   the capacity floor over time — but note the Ethash/Linzhi precedent
   (§9.6): a known schedule does not stop ASIC vendors, the real cost
   driver is the growing re-key and capacity floor |
@@ -224,14 +224,16 @@ solo-style reward variance control.
 ### 10.1 Growth schedule (public from genesis)
 
 ```
-DATASET_ITEMS(height) = 2^24 + 2^23 * floor(height / GROWTH_PERIOD_BLOCKS)
+DATASET_ITEMS(height) = 2^24 + 2^21 * floor(height / GROWTH_PERIOD_BLOCKS)
 CACHE_BYTES(height)   = DATASET_ITEMS(height) * 256 B / 32   # keeps the ratio
 GROWTH_PERIOD_BLOCKS  = 262_800        # ≈ 1 year at BLOCK_TIME = 120 s
 ```
 
 Genesis dataset: 4 GiB (2^24 items × 256 B), cache 128 MiB. Every
-GROWTH_PERIOD_BLOCKS the dataset grows by 2 GiB (+2^23 items) and the cache
-by 64 MiB, preserving the store-vs-derive ratio. Non-power-of-two item
+GROWTH_PERIOD_BLOCKS the dataset grows by 0.5 GiB (+2^21 items = +128 MiB
+cache), preserving the store-vs-derive ratio. The gentle slope keeps
+6 GB-class GPUs viable for ~4+ years — a wide launch fleet with a slow,
+predictable anti-ASIC floor rise (owner decision, 2026-11-29). Non-power-of-two item
 counts are legal — addressing is modulo (`%`), exactly as the reference and
 CUDA implementations already do. The schedule is fixed at genesis: no
 surprise forks, old cards phase out gradually, HBM2 economics strengthen

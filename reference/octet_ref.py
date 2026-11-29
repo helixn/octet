@@ -29,7 +29,7 @@ from pathlib import Path
 
 FULL_SCALE = {
     "cache_words": 1 << 21,      # 128 MiB / 64 B (genesis, v0.3)
-    "dataset_items": 1 << 24,    # 4 GiB / 256 B (genesis, v0.3; +2 GiB/year)
+    "dataset_items": 1 << 24,    # 4 GiB / 256 B (genesis, v0.3; +0.5 GiB/year)
     "item_parents": 32,
     "lanes": 4096,
     "lanes_per_block": 1024,

@@ -1,7 +1,7 @@
 """Vice City splash art + icon generator (PIL) — original neon-vice art,
 no third-party assets. Sunset over a paradise island, palms, neon coin."""
 from pathlib import Path
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 W, H = 900, 520
 ASSETS = Path(__file__).resolve().parent / "assets"
@@ -194,15 +194,24 @@ def make_coin_png(path: Path, size: int = 96):
     img.save(path)
 
 
+def graded_cover(plate, palette):
+    """Color the boulevard for each built-in cover without stretching it."""
+    image = plate.convert("RGB")
+    if palette == "miami":
+        return image
+    colors = COVER_PALETTES.get(palette, COVER_PALETTES["sunset"])
+    grade = ImageOps.colorize(ImageOps.grayscale(image), colors[0],
+                              (255, 229, 206), mid=colors[-2])
+    return Image.blend(image, grade, .73)
+
+
 def make_qr(path: Path, text: str, size: int = 190):
     import qrcode
-    qr = qrcode.QRCode(border=1, box_size=6)
+    qr = qrcode.QRCode(border=4, box_size=6)
     qr.add_data(text)
     qr.make(fit=True)
-    img = qr.make_image(fill_color="#0b0a18", back_color=(255, 196, 40))
+    img = qr.make_image(fill_color="#161025", back_color="#FFF9F4")
     img = img.convert("RGB").resize((size, size), Image.NEAREST)
-    d = ImageDraw.Draw(img)
-    d.rectangle([0, 0, size - 1, size - 1], outline=(255, 45, 149), width=4)
     img.save(path)
 
 
@@ -213,14 +222,10 @@ def ensure_all(banner_size=(980, 170), palette: str = "sunset") -> dict:
     banner = ASSETS / "banner.png"
     coin = ASSETS / "coin.png"
     # user-provided Miami Neon reference image as the primary banner
-    miami_src = ASSETS.parent.parent.parent / "banner_miami.jpg"
-    if not miami_src.exists():
-        miami_src = Path("C:/Users/wwwal/Documents/octet-hq/Miami Neon 1980's Retro Art - Etsy.jpg")
+    miami_src = ASSETS / "ocean_drive.jpg"
     if miami_src.exists():
-        from PIL import Image as PILImage
-        img = PILImage.open(miami_src).convert("RGB")
-        img = img.resize((banner_size[0], banner_size[1]), PILImage.LANCZOS)
-        img.save(banner, quality=95)
+        with Image.open(miami_src) as original:
+            ImageOps.fit(graded_cover(original, palette), banner_size).save(banner)
     elif not banner.exists() or banner_size != (980, 170):
         make_banner(banner, *banner_size, palette=palette)
     if not splash.exists():

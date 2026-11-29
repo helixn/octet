@@ -5,6 +5,8 @@ parameter. Run:            python -m app.vicecity.app
 Headless test:             python -m app.vicecity.app --selftest
 """
 import json
+import queue
+import tkinter as tk
 import os
 import subprocess
 import sys
@@ -15,11 +17,21 @@ from pathlib import Path
 
 if getattr(sys, "frozen", False):          # PyInstaller
     ASSETS = Path(getattr(sys, "_MEIPASS")) / "vicecity_assets"
+    if sys.platform == "win32":
+        # Tcl probes the ancestors of ordinary paths. An extracted runtime can
+        # be readable even when its enclosing profile cannot be enumerated.
+        bundle = ASSETS.parent.as_posix()
+        if not bundle.startswith("//?/"):
+            bundle = "//?/UNC/" + bundle[2:] if bundle.startswith("//") else "//?/" + bundle
+        os.environ["TCL_LIBRARY"] = bundle + "/_tcl_data"
+        os.environ["TK_LIBRARY"] = bundle + "/_tk_data"
 else:
     ASSETS = Path(__file__).resolve().parent / "assets"
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # sibling modules
 
 import customtkinter as ctk
+
+from coast_ui import CoastIntro, Panorama, blend, glyph
 
 PINK = "#ec4899"
 PINK_DARK = "#be185d"
@@ -35,11 +47,6 @@ GREEN = "#4ade80"
 RED = "#f87171"
 
 APPDATA_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "ViceCity"
-
-
-def ensure_assets():
-    import art
-    return art.ensure_all()
 
 
 # --- headless selftest -------------------------------------------------------
@@ -61,7 +68,7 @@ def card(parent, **kw):
 
 
 def slider_row(parent, label, frm, to, init, fmt=str, width=210,
-               progress=PINK, button=CYAN):
+               progress=None, button=None):
     """Label — slider — live value. Returns (frame, StringVar, slider)."""
     row = ctk.CTkFrame(parent, fg_color="transparent")
     var = ctk.StringVar(value=fmt(init))
@@ -73,203 +80,300 @@ def slider_row(parent, label, frm, to, init, fmt=str, width=210,
                  width=150).pack(side="left")
     slider = ctk.CTkSlider(row, from_=frm, to=to, width=width,
                            number_of_steps=max(1, int(to - frm)),
-                           progress_color=progress, button_color=button,
+                           fg_color=BORDER, progress_color=progress or PINK,
+                           button_color=button or CYAN,
                            button_hover_color=PINK, command=on_change)
     slider.set(init)
     slider.pack(side="left", padx=10)
-    val = ctk.CTkLabel(row, text=fmt(init), text_color=CYAN, width=90,
+    val = ctk.CTkLabel(row, textvariable=var, text_color=CYAN, width=90,
                        font=("Consolas", 12))
     val.pack(side="left")
     return row, var, slider
 
 
 def status_pill(parent):
-    return ctk.CTkLabel(parent, text="● офлайн", text_color=RED,
+    return ctk.CTkLabel(parent, text="●  Проверяем ноду", text_color=DIM,
                         font=("Consolas", 13, "bold"),
-                        fg_color=PANEL2, corner_radius=12, width=190,
+                        fg_color=PANEL2, corner_radius=12, width=160,
                         height=30)
 
 
 # --- GUI ---------------------------------------------------------------------
 def run_gui() -> None:
     import theme as theme_mod
-    settings = theme_mod.load_settings()
-    T = theme_mod.effective_theme(settings)
-    # live colors for this UI session (restart applies edits)
-    globals()["PINK"] = T["accent"]
-    globals()["CYAN"] = T["accent2"]
-    globals()["GOLD"] = T["gold"]
-    globals()["BG"] = T["bg"]
-    globals()["PANEL"] = T["panel"]
-    globals()["PANEL2"] = T["panel2"]
-    globals()["BORDER"] = T["border"]
-    globals()["DIM"] = T["dim"]
-    globals()["GREEN"] = T["green"]
-    globals()["RED"] = T["red"]
-    globals()["THEME"] = T
-    palette = settings.get("theme", "vice")
-    # user custom colors override
-    if settings.get("custom_colors"):
-        T.update(settings["custom_colors"])
-        globals()["PINK"] = T["accent"]
-        globals()["CYAN"] = T["accent2"]
-        globals()["GOLD"] = T["gold"]
-        globals()["BG"] = T["bg"]
-        globals()["PANEL"] = T["panel"]
-        globals()["PANEL2"] = T["panel2"]
-        globals()["BORDER"] = T["border"]
-        globals()["DIM"] = T["dim"]
-
-    assets = ensure_assets()
     ctk.set_appearance_mode("dark")
     ctk.set_default_color_theme("dark-blue")
+    first_page = "Кошелёк"
+    while True:
+        settings = theme_mod.load_settings()
+        colors = theme_mod.effective_theme(settings)
+        global PINK, PINK_DARK, CYAN, GOLD, BG, PANEL, PANEL2, BORDER, DIM, GREEN, RED
+        PINK, CYAN, GOLD = (colors[key] for key in ("accent", "accent2", "gold"))
+        BG, PANEL, PANEL2 = (colors[key] for key in ("bg", "panel", "panel2"))
+        BORDER, DIM, GREEN, RED = (colors[k] for k in ("border", "dim", "green", "red"))
+        PINK_DARK = blend(PINK, "#341441", .24)
+        root = ctk.CTk(fg_color=BG)
+        root.title("OCTET HQ · Vice City")
+        try:
+            root.iconbitmap(str(ASSETS / "icon.ico"))
+        except tk.TclError:
+            pass
+        scale = root._get_window_scaling()
+        screen_w, screen_h = root.winfo_screenwidth(), root.winfo_screenheight()
+        width = min(1240, int(screen_w/scale)-32)
+        height = min(820, int(screen_h/scale)-68)
+        root.geometry(f"{width}x{height}+{int((screen_w-width*scale)/2)}"
+                      f"+{max(0, int((screen_h-height*scale)/2)-16)}")
+        root.minsize(min(800, width), min(520, height))
+        intro = CoastIntro(root, ASSETS / "coast_flight.webp",
+                           first_page == "Кошелёк" and settings.get("launch_flight", True))
+        result = queue.Queue()
+        restarting = False
 
-    from PIL import Image
+        def restart_app():
+            nonlocal restarting
+            restarting = True
+            # A new Tk interpreter will run on this same thread. Tcl keeps its
+            # pending timers on the thread even after their widgets are gone.
+            for timer in root.tk.call("after", "info"):
+                root.tk.call("after", "cancel", timer)
+            root.destroy()
+            # CustomTkinter starts its two shared polling loops on the first
+            # widget of the next window once the previous loops have stopped.
+            ctk.ScalingTracker.update_loop_running = False
+            ctk.AppearanceModeTracker.update_loop_running = False
+            if root in ctk.AppearanceModeTracker.app_list:
+                ctk.AppearanceModeTracker.app_list.remove(root)
+
+        def load():
+            try:
+                import wallet_core
+                import mining_core
+                wallet = wallet_core.load_or_create_wallet()
+                gpus = mining_core.list_gpus()
+            except Exception as error:
+                result.put(error)
+            else:
+                result.put((wallet, gpus))
+
+        def prepare():
+            try:
+                state = result.get_nowait()
+            except queue.Empty:
+                root.after(25, prepare)
+                return
+            if isinstance(state, Exception):
+                from tkinter import messagebox
+                messagebox.showerror("OCTET HQ", f"Не удалось открыть кошелёк ({type(state).__name__}).",
+                                     parent=root)
+                root.destroy()
+                return
+            pages = build_dashboard(root, settings, colors, *state, restart_app, first_page)
+
+            def build_next():
+                try:
+                    next(pages)
+                except StopIteration as complete:
+                    intro.ready = complete.value
+                    if intro.skipped:
+                        intro.skip()
+                    return
+                except (OSError, ValueError, tk.TclError) as error:
+                    from tkinter import messagebox
+                    messagebox.showerror("OCTET HQ", f"Ошибка интерфейса ({type(error).__name__}).",
+                                         parent=root)
+                    root.destroy()
+                    return
+                root.tk.call("raise", str(intro))
+                root.after(1, build_next)
+            build_next()
+
+        threading.Thread(target=load, daemon=True).start()
+        root.after(10, prepare)
+        root.mainloop()
+        if not restarting:
+            return
+        first_page = "Оформление"
+
+
+def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
     import hashlib
+    from PIL import Image, ImageOps
+    import art as _art
+    import theme as theme_mod
     import wallet_core
     import mining_core
     import gpu_miner as gm
     import pool as pool_mod
-    import psutil_free_specs as specs_mod
 
-    holder = {"w": wallet_core.load_or_create_wallet()}
+    holder = {"w": wallet}
 
-    def wallet_commit() -> str:
+    def wallet_commit():
         return hashlib.blake2b(holder["w"]["vk"], digest_size=32).hexdigest()
 
-    root = ctk.CTk()
-    root.withdraw()
-    root.title("Vice City Wallet")
-    try:
-        root.iconbitmap(str(assets["icon"]))
-    except Exception:
-        pass
-
-    # --- splash ---------------------------------------------------------------
-    splash = ctk.CTkToplevel(root)
-    splash.overrideredirect(True)
-    img = ctk.CTkImage(Image.open(assets["splash"]), size=(900, 520))
-    ctk.CTkLabel(splash, image=img, text="").pack()
-    pvar = ctk.StringVar(value="Загрузка кошелька…")
-    ctk.CTkLabel(splash, textvariable=pvar, text_color=CYAN,
-                 font=("Consolas", 14)).place(x=30, y=470)
-    splash.update_idletasks()
-    sw, sh = splash.winfo_screenwidth(), splash.winfo_screenheight()
-    splash.geometry("900x520+%d+%d" % ((sw - 900) // 2, (sh - 520) // 2))
-    splash.attributes("-topmost", True)
-    steps = ["Открытие ключей ML-DSA-65…", "Адрес vc1 готов ✓",
-             "Рендер райского острова…"]
-    si = [0]
-
-    def step():
-        if si[0] < len(steps):
-            pvar.set(steps[si[0]])
-            si[0] += 1
-            splash.after(650, step)
-        else:
-            splash.destroy()
-            root.deiconify()
-            root.geometry("1040x700")
-            root.eval("tk::PlaceWindow . center")
-
-    splash.after(450, step)
-
-    # --- layout: banner + sidebar + pages --------------------------------------
-    banner = ctk.CTkImage(Image.open(assets["banner"]), size=(1008, 175))
-    ctk.CTkLabel(root, image=banner, text="").pack(fill="x")
-
-    body = ctk.CTkFrame(root, fg_color=BG)
+    body = ctk.CTkFrame(root, fg_color=BG, corner_radius=0)
     body.pack(fill="both", expand=True)
-
-    sidebar = ctk.CTkFrame(body, fg_color=PANEL, width=210, corner_radius=0)
+    sidebar = ctk.CTkFrame(body, fg_color=PANEL, width=214, corner_radius=0)
     sidebar.pack(side="left", fill="y")
-    wallet_name_lbl = ctk.CTkLabel(
-        sidebar, text="🏷 " + settings.get("wallet_name", "My Vice Wallet"),
-        text_color=CYAN, font=("Consolas", 12, "bold"), wraplength=180)
-    wallet_name_lbl.pack(fill="x", padx=14, pady=(2, 8))
+    sidebar.pack_propagate(False)
+    ctk.CTkFrame(body, fg_color=BORDER, width=1, corner_radius=0).pack(side="left", fill="y")
+    brand = ctk.CTkFrame(sidebar, fg_color="transparent")
+    brand.pack(fill="x", padx=20, pady=(30, 35))
+    ctk.CTkLabel(brand, image=glyph("brand", PINK, 38), text="").pack(side="left", padx=(0, 10))
+    ctk.CTkLabel(brand, text="OCTET HQ", text_color=TEXT,
+                 font=("Segoe UI Black", 23)).pack(side="left")
 
-    pages_host = ctk.CTkFrame(body, fg_color=BG)
-    pages_host.pack(side="left", fill="both", expand=True, padx=14, pady=10)
+    profile = ctk.CTkFrame(sidebar, fg_color=PANEL2, corner_radius=12)
+    profile.pack(side="bottom", fill="x", padx=12, pady=(10, 16))
+    ctk.CTkLabel(profile, text="VC", width=33, height=33, corner_radius=10,
+                 fg_color=blend(PINK, PANEL, .77), text_color=PINK,
+                 font=("Segoe UI Semibold", 14)).pack(side="left", padx=(12, 9), pady=13)
+    wallet_name_lbl = ctk.CTkLabel(profile, text=settings.get("wallet_name", "My Vice Wallet"),
+                                   text_color=TEXT, anchor="w", justify="left", wraplength=112,
+                                   font=("Segoe UI Semibold", 13))
+    wallet_name_lbl.pack(side="left", fill="x", expand=True, padx=(0, 5))
+    work = ctk.CTkFrame(body, fg_color=BG, corner_radius=0)
+    work.pack(side="left", expand=True, fill="both", padx=(16, 12), pady=(16, 8))
+    top = ctk.CTkFrame(work, fg_color="transparent")
+    top.pack(fill="x", padx=(12, 16), pady=(0, 10))
+    heading = ctk.CTkLabel(top, text="", text_color=TEXT, font=("Segoe UI", 30, "bold"))
+    heading.pack(side="left")
+    network_badge = status_pill(top)
+    network_badge.pack(side="right")
+    pages_host = ctk.CTkFrame(work, fg_color=BG, corner_radius=0)
+    pages_host.pack(fill="both", expand=True)
 
     nav_buttons = {}
     page_frames = {}
+    current = None
+    transition = None
 
     def show(name):
-        for n, f in page_frames.items():
-            if n == name:
-                f.pack(fill="both", expand=True)
-            else:
-                f.pack_forget()
-        for n, b in nav_buttons.items():
-            active = (n == name)
-            b.configure(fg_color=PINK if active else "transparent",
-                        text_color="#ffffff" if active else DIM,
-                        font=("Segoe UI", 14, "bold" if active else "normal"))
+        nonlocal current, transition
+        if current == name:
+            return
+        if transition:
+            root.after_cancel(transition)
+            transition = None
+        previous = current
+        if previous:
+            page_frames[previous].place_forget()
+        current = name
+        heading.configure(text=name)
+        for n, button in nav_buttons.items():
+            on = n == name
+            button.configure(fg_color=blend(PINK, PANEL, .80) if on else "transparent",
+                             border_width=int(on), border_color=blend(PINK, PANEL, .53),
+                             text_color=TEXT if on else DIM)
+        frame = page_frames[name]
+        started = time.monotonic()
+        def move():
+            nonlocal transition
+            fraction = min(1, (time.monotonic()-started)/.16) if previous else 1
+            frame.place(x=0, y=round(10*(1-fraction)**2), relwidth=1, relheight=1)
+            transition = root.after(16, move) if fraction < 1 else None
+        move()
 
-    def add_nav(label):
-        b = ctk.CTkButton(sidebar, text=label, anchor="w", height=46,
-                          corner_radius=10, font=("Segoe UI", 14),
-                          fg_color="transparent", text_color=TEXT,
-                          hover_color=PANEL2,
-                          command=lambda: show(label))
-        b.pack(fill="x", padx=12, pady=6)
-        nav_buttons[label] = b
-        page_frames[label] = ctk.CTkScrollableFrame(pages_host, fg_color=BG)
-        return page_frames[label]
+    def add_nav(label, icon, bottom=False):
+        if icon == "appearance":
+            ctk.CTkFrame(sidebar, height=1, fg_color=BORDER).pack(fill="x", padx=22, pady=15)
+        button = ctk.CTkButton(sidebar, text=label, image=glyph(icon, CYAN if bottom else PINK),
+                               compound="left", anchor="w", height=44, border_spacing=12,
+                               corner_radius=10, font=("Segoe UI Semibold", 14),
+                               fg_color="transparent", text_color=DIM, hover_color=PANEL2,
+                               command=lambda: show(label))
+        button.pack(fill="x", padx=12, pady=3)
+        nav_buttons[label] = button
+        page = ctk.CTkScrollableFrame(pages_host, fg_color=BG, corner_radius=0,
+                                      scrollbar_button_color=BORDER,
+                                      scrollbar_button_hover_color=DIM)
+        page_frames[label] = page
+        return page
 
-    page_wallet = add_nav("💰  Кошелёк")
-    page_mining = add_nav("⛏  Майнинг")
-    page_node = add_nav("🌐  Нода")
-    page_pool = add_nav("🏊  Пул")
-    page_theme = add_nav("🎨  Оформление")
-    page_about = add_nav("ℹ  О монете")
-
+    page_wallet = add_nav("Кошелёк", "wallet")
+    page_mining = add_nav("Майнинг", "mining")
+    page_node = add_nav("Нода", "node")
+    page_pool = add_nav("Пул", "pool")
+    page_theme = add_nav("Оформление", "appearance", True)
+    page_about = add_nav("О монете", "about", True)
     node_url = ctk.StringVar(value="http://127.0.0.1:9332")
+    yield
 
-    # ============================ WALLET PAGE ==================================
     wf = page_wallet
-    ctk.CTkLabel(wf, text="Кошелёк", font=("Segoe UI", 28, "bold"),
-                 text_color=PINK).pack(anchor="w", padx=8, pady=(6, 10))
+    cover_path = theme_mod.active_cover_path(settings)
+    cover = None
+    if cover_path:
+        try:
+            with Image.open(cover_path) as custom:
+                cover = ImageOps.exif_transpose(custom).convert("RGB")
+        except (OSError, ValueError):
+            pass
+    if cover is None:
+        with Image.open(ASSETS / "ocean_drive.jpg") as plate:
+            cover = _art.graded_cover(plate, settings.get("cover_palette", T["cover"].split(":")[-1]))
+    hero = Panorama(wf, cover, BG, BG)
+    hero.configure(height=round(190*work._get_widget_scaling()))
+    hero.pack(fill="x", padx=8, pady=(0, 6))
 
-    addr_card = card(wf)
-    addr_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(addr_card, text="АДРЕС", text_color=TEXT,
-                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
-                                                     pady=(14, 0))
-    addr_var = ctk.StringVar(value=holder["w"]["address"])
-    ctk.CTkEntry(addr_card, textvariable=addr_var, width=660,
-                 font=("Consolas", 12), state="readonly",
-                 fg_color=PANEL2, border_color=BORDER).pack(anchor="w",
-                                                            padx=20, pady=4)
-    ctk.CTkLabel(addr_card,
-                 text="ML-DSA-65 (FIPS 204) · quantum-safe · "
-                      f"ключи: {APPDATA_DIR / 'wallet.json'}",
-                 text_color=DIM, font=("Consolas", 11)).pack(
-        anchor="w", padx=20, pady=(0, 6))
-
-    bal_card = card(wf)
-    bal_card.pack(fill="x", padx=8, pady=6)
-    coin_img = ctk.CTkImage(Image.open(assets["coin"]), size=(84, 84))
-    ctk.CTkLabel(bal_card, image=coin_img, text="").pack(side="left",
-                                                         padx=24, pady=16)
+    overview = ctk.CTkFrame(wf, fg_color="transparent")
+    overview.pack(fill="x", padx=8, pady=6)
+    bal_card = card(overview, fg_color=blend(PINK, PANEL, .94))
+    addr_card = card(overview)
+    overview.grid_columnconfigure(1, weight=1)
+    def arrange_summary(event):
+        if event.widget != overview:
+            return
+        narrow = event.width < 730 * work._get_widget_scaling()
+        bal_card.grid(row=0, column=0, columnspan=2 if narrow else 1,
+                      sticky="nsew", padx=(0, 0 if narrow else 10))
+        addr_card.grid(row=int(narrow), column=0 if narrow else 1, columnspan=2 if narrow else 1,
+                       sticky="nsew", pady=(8 if narrow else 0, 0))
+    overview.bind("<Configure>", arrange_summary)
+    bal_card.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+    addr_card.grid(row=0, column=1, sticky="nsew")
+    ctk.CTkLabel(bal_card, text="Доступный баланс", text_color=DIM,
+                 font=("Segoe UI Semibold", 14)).pack(anchor="w", padx=18, pady=(12, 0))
     bal_var = ctk.StringVar(value="— VC")
-    ctk.CTkLabel(bal_card, textvariable=bal_var, font=("Segoe UI", 34, "bold"),
-                 text_color=GOLD).pack(side="left", padx=8)
-    ctk.CTkLabel(bal_card, text="VC · Vice City", text_color=DIM).pack(
-        side="left", padx=(0, 18), pady=(0, 26))
+    ctk.CTkLabel(bal_card, textvariable=bal_var, text_color=TEXT,
+                 font=("Segoe UI", 32, "bold")).pack(anchor="w", padx=18)
+    bal_sub = ctk.CTkLabel(bal_card, text="Ожидание ноды", text_color=DIM,
+                           font=("Segoe UI", 12), wraplength=180, anchor="w", justify="left")
+    bal_sub.pack(anchor="w", padx=18, pady=(0, 4))
+    ctk.CTkButton(bal_card, text="Обновить баланс", command=lambda: refresh_balance(),
+                  height=30, fg_color=PANEL2, hover_color=BORDER, text_color=CYAN,
+                  border_width=1, border_color=BORDER).pack(anchor="w", padx=18, pady=(0, 14))
 
-    bal_sub = ctk.CTkLabel(bal_card, text="баланс из ноды", text_color=DIM,
-                           font=("Consolas", 11))
-    bal_sub.pack(side="left", padx=6, pady=(0, 30))
-
+    addr_var = ctk.StringVar(value=holder["w"]["address"])
+    commit_hex = wallet_commit()
+    commit_var = ctk.StringVar(value=commit_hex)
     qr_path = APPDATA_DIR / "address_qr.png"
-    import art as _art
-    _art.make_qr(qr_path, holder["w"]["address"])
-    qr_img = ctk.CTkImage(Image.open(qr_path), size=(150, 150))
-    ctk.CTkLabel(bal_card, image=qr_img, text="").pack(side="right", padx=20,
-                                                       pady=10)
-
-    node_proc = {"p": None}
+    def qr_image():
+        _art.make_qr(qr_path, addr_var.get())
+        with Image.open(qr_path) as img:
+            return ctk.CTkImage(img.copy(), size=(108, 108))
+    qr_label = ctk.CTkLabel(addr_card, image=qr_image(), text="")
+    qr_label.pack(side="right", padx=(0, 16))
+    details = ctk.CTkFrame(addr_card, fg_color="transparent")
+    details.pack(fill="both", expand=True, side="left", padx=16, pady=(8, 6))
+    copy_icon = glyph("copy", CYAN, 16)
+    def copy_value(var, message):
+        root.clipboard_clear()
+        root.clipboard_append(var.get())
+        copy_info.configure(text=message, text_color=GREEN)
+    for label, var, message in (("Адрес кошелька", addr_var, "Адрес скопирован"),
+                                ("Код для входящих платежей (commit)", commit_var, "Код скопирован")):
+        ctk.CTkLabel(details, text=label, text_color=TEXT, font=("Segoe UI Semibold", 13),
+                     height=24).pack(anchor="w")
+        row = ctk.CTkFrame(details, fg_color="transparent")
+        row.pack(fill="x", pady=(0, 3))
+        ctk.CTkButton(row, text="", image=copy_icon, width=32, height=30,
+                      fg_color=PANEL2, hover_color=BORDER,
+                      command=lambda v=var, m=message: copy_value(v, m)).pack(side="right", padx=(6, 0))
+        ctk.CTkEntry(row, textvariable=var, state="readonly", font=("Consolas", 12),
+                     height=30, border_color=BORDER, fg_color=PANEL2).pack(fill="x", expand=True)
+    copy_info = ctk.CTkLabel(details, text="ML-DSA-65  ·  FIPS 204", text_color=DIM,
+                             height=20, font=("Consolas", 10))
+    copy_info.pack(anchor="w")
 
     def ensure_node() -> bool:
         """Auto-start vicd if unreachable. Returns True when ready."""
@@ -301,74 +405,51 @@ def run_gui() -> None:
         return False
 
     def refresh_balance():
-        try:
-            commit = wallet_commit()
-            info = gm.http_json(node_url.get() + "/api/info", timeout=4)
-            bal = gm.http_json(node_url.get() + "/api/balance?commit=" + commit,
-                               timeout=4)
-            bal_var.set(f"{bal['balance']} VC")
-            bal_sub.configure(text=f"нода онлайн · высота {info['height']}",
-                              text_color=GREEN)
-        except Exception as e:
-            bal_var.set("— VC")
-            bal_sub.configure(text=f"нода недоступна ({e.__class__.__name__})",
-                              text_color=RED)
-
-    commit_hex = wallet_commit()
-    commit_var = ctk.StringVar(value=commit_hex)
-    ctk.CTkLabel(addr_card, text="КОД ДЛЯ ВХОДЯЩИХ ПЛАТЕЖЕЙ (commit):",
-                 text_color=CYAN, font=("Consolas", 12, "bold")).pack(
-        anchor="w", padx=20, pady=(8, 0))
-    ctk.CTkEntry(addr_card, textvariable=commit_var, width=660,
-                 font=("Consolas", 12), state="readonly",
-                 fg_color=PANEL2, border_color=BORDER).pack(anchor="w",
-                                                            padx=20, pady=4)
-
-    def copy_commit():
-        root.clipboard_clear()
-        root.clipboard_append(commit_hex)
-        copy_info.configure(text="✓ commit скопирован")
-
-    def copy_addr():
-        root.clipboard_clear()
-        root.clipboard_append(holder["w"]["address"])
-        copy_info.configure(text="✓ адрес скопирован в буфер")
-
-    brow = ctk.CTkFrame(wf, fg_color="transparent")
-    brow.pack(anchor="w", padx=8, pady=8)
-    ctk.CTkButton(brow, text="Скопировать адрес", command=copy_addr,
-                  fg_color=PINK, hover_color=PINK_DARK, height=38).pack(
-        side="left", padx=6)
-    ctk.CTkButton(brow, text="⟳ Обновить баланс", command=refresh_balance,
-                  fg_color=PANEL2, hover_color=PANEL, height=38,
-                  border_width=1, border_color=BORDER).pack(side="left",
-                                                            padx=6)
-    ctk.CTkButton(brow, text="Скопировать commit", command=copy_commit,
-                  fg_color=PANEL2, hover_color=PANEL, height=38,
-                  border_width=1, border_color=BORDER).pack(side="left",
-                                                            padx=6)
-    copy_info = ctk.CTkLabel(wf, text="", text_color=GREEN,
-                             font=("Consolas", 11))
-    copy_info.pack(anchor="w", padx=10)
-
-
-    # ------------------------ cold wallet --------------------------------------
-    def refresh_wallet_ui():
-        addr_var.set(holder["w"]["address"])
-        _art.make_qr(qr_path, holder["w"]["address"])
-        new_qr = ctk.CTkImage(Image.open(qr_path), size=(150, 150))
-        for wdg in bal_card.pack_slaves():
+        commit, url = wallet_commit(), node_url.get()
+        balance_result = queue.Queue()
+        def fetch():
             try:
-                if wdg.cget("image"):
-                    wdg.configure(image=new_qr)
-                    break
+                info = gm.http_json(url + "/api/info", timeout=4)
+                bal = gm.http_json(url + "/api/balance?commit=" + commit, timeout=4)
+                balance_result.put((bal["balance"], info["height"]))
             except Exception:
-                pass
-        copy_info.configure(text="✓ кошелёк обновлён")
+                balance_result.put(None)
+        def apply():
+            try:
+                result = balance_result.get_nowait()
+            except queue.Empty:
+                root.after(80, apply)
+                return
+            if commit != wallet_commit() or url != node_url.get():
+                return
+            if result is None:
+                bal_var.set("— VC")
+                bal_sub.configure(text="Нода недоступна", text_color=DIM)
+            else:
+                balance, height = result
+                bal_var.set(f"{balance:,} VC".replace(",", " "))
+                bal_sub.configure(text=f"Блок {height}", text_color=GREEN)
+                set_priv_limit(balance)
+                limit = max(1, int(balance))
+                selected = min(int(send_slider.get()), int(balance))
+                send_slider.configure(to=limit, number_of_steps=limit)
+                send_slider.set(selected)
+                send_amount_var.set(str(selected))
+        threading.Thread(target=fetch, daemon=True).start()
+        apply()
+
+    def refresh_wallet_ui():
+        nonlocal commit_hex
+        commit_hex = wallet_commit()
+        commit_var.set(commit_hex)
+        addr_var.set(holder["w"]["address"])
+        qr_label.configure(image=qr_image())
+        bal_var.set("— VC")
+        copy_info.configure(text="Кошелёк обновлён", text_color=GREEN)
 
     def save_cold(cold):
         import tkinter.messagebox as mb
-        if WALLET_FILE.exists():
+        if wallet_core.WALLET_FILE.exists():
             if not mb.askyesno(
                 "Перезаписать кошелёк?",
                 "Текущий кошелёк будет ПЕРЕЗАПИСАН. Старые ключи будут "
@@ -467,7 +548,7 @@ def run_gui() -> None:
                       command=regenerate, fg_color=PANEL2, border_width=1,
                       border_color=BORDER).pack(side="left", padx=6)
         ctk.CTkButton(brow, text="🆕 СОЗДАТЬ КОШЕЛЁК", command=do_create,
-                      fg_color=PINK, hover_color=PINK_DARK,
+                      fg_color=PINK, hover_color=PINK_DARK, text_color="#140B22",
                       font=("Segoe UI", 14, "bold"), height=40,
                       width=220).pack(side="left", padx=6)
 
@@ -503,28 +584,23 @@ def run_gui() -> None:
                 dlg.destroy()
 
         ctk.CTkButton(dlg, text="🔑 ВОССТАНОВИТЬ", command=do_restore,
-                      fg_color=PINK, hover_color=PINK_DARK,
+                      fg_color=PINK, hover_color=PINK_DARK, text_color="#140B22",
                       font=("Segoe UI", 14, "bold"), height=40,
                       width=220).pack(pady=10)
 
     cold_card = card(wf)
     cold_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(cold_card, text="ХОЛОДНЫЙ КОШЕЛЁК · 24 слова "
-                                 "(BIP-39 → ML-DSA seed)", text_color=TEXT,
-                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
-                                                     pady=(12, 0))
-    ctk.CTkLabel(cold_card, text="24 слова = 256 бит энтропии = seed ключей. "
-                                 "Одни и те же слова на любом устройстве "
-                                 "восстанавливают тот же vc1-адрес. Слова не "
-                                 "хранятся в файле кошелька.",
-                 text_color=DIM, font=("Consolas", 11)).pack(
-        anchor="w", padx=20, pady=(2, 6))
+    ctk.CTkLabel(cold_card, text="Холодный кошелёк", text_color=TEXT,
+                 font=("Segoe UI Semibold", 17)).pack(anchor="w", padx=20, pady=(12, 0))
+    ctk.CTkLabel(cold_card, text="Фраза из 24 слов BIP-39 позволяет восстановить адрес и ключи.",
+                 text_color=DIM, font=("Segoe UI", 13), justify="left", wraplength=540).pack(
+        anchor="w", padx=20, pady=(0, 6))
     cold_row = ctk.CTkFrame(cold_card, fg_color="transparent")
-    cold_row.pack(pady=(4, 14))
-    ctk.CTkButton(cold_row, text="🆕 Создать холодный кошелёк",
-                  command=create_cold_dialog, fg_color=PINK,
+    cold_row.pack(anchor="w", padx=14, pady=(4, 14))
+    ctk.CTkButton(cold_row, text="Создать кошелёк",
+                  command=create_cold_dialog, fg_color=PINK, text_color="#140B22",
                   hover_color=PINK_DARK, height=40).pack(side="left", padx=8)
-    ctk.CTkButton(cold_row, text="🔑 Восстановить из слов",
+    ctk.CTkButton(cold_row, text="Восстановить из слов",
                   command=restore_dialog, fg_color=PANEL2,
                   hover_color=PANEL, height=40, border_width=1,
                   border_color=BORDER).pack(side="left", padx=8)
@@ -533,60 +609,45 @@ def run_gui() -> None:
     from dilithium_py.ml_dsa import ML_DSA_65 as _py_dsa
     send_card = card(wf)
     send_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(send_card, text="ОТПРАВИТЬ (Tier 0 · прозрачная транзакция)",
-                 text_color=CYAN, font=("Consolas", 12, "bold")).pack(
+    ctk.CTkLabel(send_card, text="Перевод VC",
+                 text_color=TEXT, font=("Segoe UI Semibold", 17)).pack(
         anchor="w", padx=20, pady=(12, 0))
-    ctk.CTkLabel(send_card, text="Commit получателя (из его кошелька):",
+    ctk.CTkLabel(send_card, text="Код получателя (commit)",
                  text_color=DIM).pack(anchor="w", padx=20, pady=(4, 0))
     to_commit = ctk.StringVar()
     ctk.CTkEntry(send_card, textvariable=to_commit, width=660,
                  font=("Consolas", 12), fg_color=PANEL2,
                  border_color=BORDER).pack(anchor="w", padx=20, pady=4)
-    send_row, send_amount_var, _ = slider_row(
+    send_row, send_amount_var, send_slider = slider_row(
         send_card, "Сумма VC:", 0, 1, 0, width=240)  # to=1 until balance known
     send_row.pack(fill="x", padx=20, pady=6)
 
-    def update_send_max():
-        try:
-            bal = gm.http_json(node_url.get() + "/api/balance?commit="
-                               + commit_hex, timeout=4)
-            bal_val = int(bal["balance"])
-        except Exception:
-            bal_val = 0
-        send_amount_var.set(str(min(bal_val, 10_000_000)))
-        for wdg in send_row.pack_slaves():
-            if isinstance(wdg, ctk.CTkSlider):
-                wdg.configure(to=max(1, bal_val),
-                              number_of_steps=max(1, bal_val))
-                wdg.set(min(bal_val, 10_000_000))
-
-    ctk.CTkLabel(send_card, text="Подпись локально твоим ML-DSA-65 ключом; "
-                                 "канонизация txid — на ноде (Rust)",
-                 text_color=DIM, font=("Consolas", 11)).pack(
+    ctk.CTkLabel(send_card, text="Прозрачный перевод · Подпись ML-DSA-65 на этом устройстве",
+                 text_color=DIM, font=("Segoe UI", 12)).pack(
         anchor="w", padx=20, pady=(0, 8))
 
     def do_send():
         try:
             dst = to_commit.get().strip()
             if len(dst) != 64:
-                copy_info.configure(text="✗ commit получателя = 64 hex-символа")
+                send_info.configure(text="✗ commit получателя = 64 hex-символа")
                 return
             all_utxos = gm.http_json(node_url.get() + "/api/utxos?commit="
                                      + commit_hex, timeout=5)["utxos"]
             if not all_utxos:
-                copy_info.configure(text="✗ нет средств (нода офлайн?)")
+                send_info.configure(text="✗ нет средств (нода офлайн?)")
                 return
             amount = int(float(send_amount_var.get()))
             # largest-first until covered, capped at 50 inputs (block size)
             utxos = sorted(all_utxos, key=lambda u: -u["amount"])[:50]
             total = sum(u["amount"] for u in utxos)
             if total < amount:
-                copy_info.configure(text=f"✗ крупные UTXO не покрывают "
+                send_info.configure(text=f"✗ крупные UTXO не покрывают "
                                          f"{amount} (всего {total})")
                 return
             amount = int(float(send_amount_var.get()))
             if amount <= 0 or amount > total:
-                copy_info.configure(text=f"✗ сумма вне диапазона 0…{total}")
+                send_info.configure(text=f"✗ сумма вне диапазона 0…{total}")
                 return
             inputs = [{"prev_txid": u["prev_txid"],
                        "out_index": u["out_index"]} for u in utxos]
@@ -607,18 +668,21 @@ def run_gui() -> None:
                 inp["sig"] = list(sig)
             res = gm.http_json(node_url.get() + "/api/tx", tx, timeout=15)
             if "accepted" in res:
-                copy_info.configure(text=f"✓ отправлено {amount} VC · "
+                send_info.configure(text=f"✓ отправлено {amount} VC · "
                                          f"tx {res['accepted'][:12]}…")
                 root.after(300, refresh_balance)
             else:
-                copy_info.configure(text=f"✗ отклонено: {res.get('error')}")
+                send_info.configure(text=f"✗ отклонено: {res.get('error')}")
         except Exception as e:
-            copy_info.configure(text=f"✗ {e.__class__.__name__}: {e}")
+            send_info.configure(text=f"✗ {e.__class__.__name__}: {e}")
 
-    ctk.CTkButton(send_card, text="➤ ОТПРАВИТЬ", command=do_send,
-                  fg_color=PINK, hover_color=PINK_DARK,
+    ctk.CTkButton(send_card, text="Отправить VC", command=do_send,
+                  fg_color=PINK, hover_color=PINK_DARK, text_color="#140B22",
                   font=("Segoe UI", 14, "bold"), height=42, width=200).pack(
-        pady=(2, 14))
+        anchor="w", padx=20, pady=(2, 4))
+    send_info = ctk.CTkLabel(send_card, text="", height=18, text_color=TEXT,
+                             font=("Segoe UI", 12), wraplength=480, justify="left")
+    send_info.pack(anchor="w", padx=20, pady=(0, 6))
 
     # ------------------------ private mode (Tier 2) ----------------------------
     import secrets as _secrets
@@ -648,8 +712,6 @@ def run_gui() -> None:
         total = sum(n["amount"] for n in notes)
         notes_lbl.configure(text=f"нот: {len(notes)} · "
                                  f"приватный баланс: {total} VC")
-
-    refresh_notes()
 
     def _new_note_commit(amount):
         rho = _secrets.token_bytes(32)
@@ -788,7 +850,7 @@ def run_gui() -> None:
             priv_info.configure(text=f"✗ {e.__class__.__name__}: {e}",
                                 text_color=RED)
 
-    priv_amount_row, priv_amount_var, _ = slider_row(
+    priv_amount_row, priv_amount_var, priv_slider = slider_row(
         priv_card, "Сумма, VC:", 0, 1, 0, width=220)
     priv_amount_row.pack(fill="x", padx=20, pady=4)
 
@@ -796,14 +858,14 @@ def run_gui() -> None:
         try:
             bal = gm.http_json(node_url.get() + "/api/balance?commit="
                                + commit_hex, timeout=3)["balance"]
-            for wdg in priv_amount_row.pack_slaves():
-                if isinstance(wdg, ctk.CTkSlider):
-                    wdg.configure(to=max(1, bal),
-                                  number_of_steps=max(1, bal))
-                    wdg.set(min(bal, 10_000_000))
-            priv_amount_var.set(str(min(bal, 10_000_000)))
+            set_priv_limit(bal)
         except Exception:
             pass
+
+    def set_priv_limit(bal):
+        priv_slider.configure(to=max(1, bal), number_of_steps=max(1, bal))
+        priv_slider.set(min(bal, 10_000_000))
+        priv_amount_var.set(str(min(bal, 10_000_000)))
 
     priv_row = ctk.CTkFrame(priv_card, fg_color="transparent")
     priv_row.pack(pady=(4, 6))
@@ -811,17 +873,15 @@ def run_gui() -> None:
 
     def _set_active(mode):
         priv_mode["mode"] = mode
-        WHITE_BG = "#ffffff"
-        BLACK_BG = "#111111"
         if mode == "shield":
-            btn_shield.configure(fg_color=WHITE_BG, text_color="#0b0a18",
+            btn_shield.configure(fg_color=CYAN, text_color="#0b0a18",
                                  font=("Segoe UI", 14, "bold"))
-            btn_unshield.configure(fg_color=BLACK_BG, text_color=DIM,
+            btn_unshield.configure(fg_color=PANEL2, text_color=DIM,
                                    font=("Segoe UI", 14))
         else:
-            btn_unshield.configure(fg_color=WHITE_BG, text_color="#0b0a18",
+            btn_unshield.configure(fg_color=CYAN, text_color="#0b0a18",
                                    font=("Segoe UI", 14, "bold"))
-            btn_shield.configure(fg_color=BLACK_BG, text_color=DIM,
+            btn_shield.configure(fg_color=PANEL2, text_color=DIM,
                                  font=("Segoe UI", 14))
 
     def _run_priv():
@@ -835,16 +895,16 @@ def run_gui() -> None:
     btn_shield = ctk.CTkButton(priv_row, text="🔒 Экранировать",
                                command=lambda: (_set_active("shield"),
                                                 _run_priv()),
-                               fg_color="#111111", text_color=DIM,
+                               fg_color=PANEL2, hover_color=BORDER, text_color=DIM,
                                height=40, width=170, corner_radius=8)
     btn_shield.pack(side="left", padx=6)
     btn_unshield = ctk.CTkButton(priv_row, text="🔓 Раскрыть",
                                  command=lambda: (_set_active("unshield"),
                                                   _run_priv()),
-                                 fg_color="#111111", text_color=DIM,
+                                 fg_color=PANEL2, hover_color=BORDER, text_color=DIM,
                                  height=40, width=170, corner_radius=8)
     btn_unshield.pack(side="left", padx=6)
-    priv_info = ctk.CTkLabel(priv_card, text="Нажми кнопку — белая = режим выбран",
+    priv_info = ctk.CTkLabel(priv_card, text="Выберите действие для указанной суммы.",
                              text_color=DIM, font=("Consolas", 11),
                              wraplength=900, justify="left")
     priv_info.pack(anchor="w", padx=20, pady=(0, 6))
@@ -859,21 +919,23 @@ def run_gui() -> None:
 
     # ============================ MINING PAGE ==================================
     mf = page_mining
-    ctk.CTkLabel(mf, text="Майнинг", font=("Segoe UI", 28, "bold"),
-                 text_color=CYAN).pack(anchor="w", padx=8, pady=(6, 10))
+    yield
 
-    gpus = mining_core.list_gpus()
+
     gpu_card = card(mf)
     gpu_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(gpu_card, text="КАРТЫ · power limit, W (0 = без лимита)",
+    ctk.CTkLabel(gpu_card, text="Видеокарты и лимит мощности",
                  text_color=TEXT,
-                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
+                 font=("Segoe UI Semibold", 16)).pack(anchor="w", padx=20,
                                                      pady=(12, 0))
     gpu_frame = ctk.CTkScrollableFrame(gpu_card, fg_color="transparent",
                                        height=150)
     gpu_frame.pack(fill="x", padx=10, pady=6)
     gpu_vars = {}
     pl_vars = {}
+    if not gpus:
+        ctk.CTkLabel(gpu_frame, text="Видеокарты NVIDIA не обнаружены", text_color=DIM).pack(
+            anchor="w", padx=12, pady=8)
     for g in gpus:
         row = ctk.CTkFrame(gpu_frame, fg_color="transparent")
         row.pack(fill="x", pady=4)
@@ -891,8 +953,8 @@ def run_gui() -> None:
 
     sliders_card = card(mf)
     sliders_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(sliders_card, text="ПАРАМЕТРЫ", text_color=TEXT,
-                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
+    ctk.CTkLabel(sliders_card, text="Параметры майнинга", text_color=TEXT,
+                 font=("Segoe UI Semibold", 16)).pack(anchor="w", padx=20,
                                                      pady=(12, 0))
     cores_row, cores_var, _ = slider_row(
         sliders_card, "Ядра CPU:", 1, mining_core.cpu_count(),
@@ -907,7 +969,7 @@ def run_gui() -> None:
                  text_color=DIM, font=("Consolas", 11)).pack(
         anchor="w", padx=20, pady=(2, 12))
 
-    log = ctk.CTkTextbox(mf, height=210, fg_color="#0d0a20",
+    log = ctk.CTkTextbox(mf, height=210, fg_color=BG,
                          font=("Consolas", 11), text_color=CYAN,
                          border_width=1, border_color=BORDER,
                          corner_radius=14)
@@ -980,28 +1042,28 @@ def run_gui() -> None:
 
     mrow = ctk.CTkFrame(mf, fg_color="transparent")
     mrow.pack(pady=6)
-    ctk.CTkButton(mrow, text="🚀 ЗАПУСТИТЬ МАЙНИНГ", command=start_mining,
-                  fg_color=PINK, hover_color=PINK_DARK,
+    ctk.CTkButton(mrow, text="Запустить майнинг", command=start_mining,
+                  fg_color=PINK, hover_color=PINK_DARK, text_color="#140B22",
                   font=("Segoe UI", 14, "bold"), height=42, width=220).pack(
         side="left", padx=8)
-    ctk.CTkButton(mrow, text="⏹ СТОП", command=stop_mining,
-                  fg_color=PANEL2, hover_color="#3a2f66", border_width=1,
+    ctk.CTkButton(mrow, text="Остановить", command=stop_mining,
+                  fg_color=PANEL2, hover_color=BORDER, border_width=1,
                   border_color=BORDER, font=("Segoe UI", 14, "bold"),
                   height=42, width=130).pack(side="left", padx=8)
 
     # ============================ NODE PAGE ====================================
     nf = page_node
-    ctk.CTkLabel(nf, text="Нода", font=("Segoe UI", 28, "bold"),
-                 text_color=GOLD).pack(anchor="w", padx=8, pady=(6, 10))
+    yield
+
 
     ncard = card(nf)
     ncard.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(ncard, text="ПАРАМЕТРЫ НОДЫ (vicd)", text_color=TEXT,
-                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
+    ctk.CTkLabel(ncard, text="Параметры ноды", text_color=TEXT,
+                 font=("Segoe UI Semibold", 16)).pack(anchor="w", padx=20,
                                                      pady=(12, 0))
     node_path = ctk.StringVar(
-        value=str(Path(__file__).resolve().parents[2] / "node" / "target"
-                  / "release" / "vicd.exe"))
+        value=str((Path(sys.executable).parent if getattr(sys, "frozen", False) else
+                   Path(__file__).resolve().parents[2] / "node" / "target" / "release") / "vicd.exe"))
     ctk.CTkEntry(ncard, textvariable=node_path, width=680,
                  font=("Consolas", 12), fg_color=PANEL2,
                  border_color=BORDER).pack(anchor="w", padx=20, pady=4)
@@ -1021,17 +1083,28 @@ def run_gui() -> None:
     node_pill.pack(anchor="w", padx=8, pady=4)
 
     def poll_node():
-        while True:
+        url = node_url.get()
+        status = queue.Queue()
+        def fetch():
             try:
-                info = gm.http_json(node_url.get() + "/api/info", timeout=3)
-                node_pill.after(0, lambda i=info: node_pill.configure(
-                    text=f"● онлайн · h {i['height']}", text_color=GREEN))
+                status.put(gm.http_json(url + "/api/info", timeout=3)["height"])
             except Exception:
-                node_pill.after(0, lambda: node_pill.configure(
-                    text="● офлайн", text_color=RED))
-            time.sleep(5)
-
-    threading.Thread(target=poll_node, daemon=True).start()
+                status.put(None)
+        def apply():
+            try:
+                height = status.get_nowait()
+            except queue.Empty:
+                root.after(100, apply)
+                return
+            if url == node_url.get():
+                online = height is not None
+                short = "●  Нода онлайн" if online else "●  Нода офлайн"
+                network_badge.configure(text=short, text_color=GREEN if online else DIM)
+                node_pill.configure(text=f"{short} · {height}" if online else short,
+                                    text_color=GREEN if online else DIM)
+            root.after(5000, poll_node)
+        threading.Thread(target=fetch, daemon=True).start()
+        apply()
 
     def start_node():
         exe = node_path.get().strip()
@@ -1056,19 +1129,19 @@ def run_gui() -> None:
 
     nrow = ctk.CTkFrame(nf, fg_color="transparent")
     nrow.pack(pady=6)
-    ctk.CTkButton(nrow, text="▶ ЗАПУСТИТЬ НОДУ", command=start_node,
-                  fg_color=GOLD, hover_color="#d8a020", text_color="#0b0a18",
+    ctk.CTkButton(nrow, text="Запустить ноду", command=start_node,
+                  fg_color=GOLD, hover_color=blend(GOLD, PANEL, .22), text_color="#0b0a18",
                   font=("Segoe UI", 14, "bold"), height=42, width=200).pack(
         side="left", padx=8)
-    ctk.CTkButton(nrow, text="⏹ СТОП", command=stop_node,
-                  fg_color=PANEL2, hover_color="#3a2f66", border_width=1,
+    ctk.CTkButton(nrow, text="Остановить", command=stop_node,
+                  fg_color=PANEL2, hover_color=BORDER, border_width=1,
                   border_color=BORDER, font=("Segoe UI", 14, "bold"),
                   height=42, width=130).pack(side="left", padx=8)
 
     # ============================ POOL PAGE ====================================
     pf = page_pool
-    ctk.CTkLabel(pf, text="Пул", font=("Segoe UI", 28, "bold"),
-                 text_color=CYAN).pack(anchor="w", padx=8, pady=(6, 10))
+    yield
+
     ctk.CTkLabel(pf, text="Свой майнинг-пул: майнеры подключают gpu_miner "
                           "к адресу пула; пул раздаёт jobs ноды, "
                           "перепроверяет решения и ведёт статы шаров.",
@@ -1082,7 +1155,7 @@ def run_gui() -> None:
     hw_card.pack(fill="x", padx=8, pady=6)
     ctk.CTkLabel(hw_card, text="ТРЕБОВАНИЯ К МОЩНОСТИ (пороги — слайдеры)",
                  text_color=TEXT,
-                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
+                 font=("Segoe UI Semibold", 16)).pack(anchor="w", padx=20,
                                                      pady=(12, 0))
     hw_pill = ctk.CTkLabel(
         hw_card,
@@ -1107,8 +1180,8 @@ def run_gui() -> None:
 
     pool_card = card(pf)
     pool_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(pool_card, text="НАСТРОЙКИ ПУЛА", text_color=TEXT,
-                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
+    ctk.CTkLabel(pool_card, text="Настройки пула", text_color=TEXT,
+                 font=("Segoe UI Semibold", 16)).pack(anchor="w", padx=20,
                                                      pady=(12, 0))
     pool_name_var = ctk.StringVar(
         value=settings.get("wallet_name", "My Vice Pool") + " Pool")
@@ -1203,47 +1276,51 @@ def run_gui() -> None:
 
     prow = ctk.CTkFrame(pf, fg_color="transparent")
     prow.pack(pady=6)
-    ctk.CTkButton(prow, text="▶ ЗАПУСТИТЬ ПУЛ", command=start_pool,
-                  fg_color=CYAN, hover_color="#00b0cc", text_color="#0b0a18",
+    ctk.CTkButton(prow, text="Запустить пул", command=start_pool,
+                  fg_color=CYAN, hover_color=blend(CYAN, PANEL, .22), text_color="#0b0a18",
                   font=("Segoe UI", 14, "bold"), height=42,
                   width=200).pack(side="left", padx=8)
-    ctk.CTkButton(prow, text="⏹ СТОП", command=stop_pool,
-                  fg_color=PANEL2, hover_color="#3a2f66", border_width=1,
+    ctk.CTkButton(prow, text="Остановить", command=stop_pool,
+                  fg_color=PANEL2, hover_color=BORDER, border_width=1,
                   border_color=BORDER, font=("Segoe UI", 14, "bold"),
                   height=42, width=130).pack(side="left", padx=8)
 
     # ============================ THEME PAGE ===================================
     tf = page_theme
-    ctk.CTkLabel(tf, text="Оформление", font=("Segoe UI", 28, "bold"),
-                 text_color=PINK).pack(anchor="w", padx=8, pady=(6, 10))
-    ctk.CTkLabel(tf, text="Цвета, обложка и имя кошелька. «Применить» "
-                          "перезапускает окно с новой темой.",
-                 text_color=DIM, font=("Consolas", 12)).pack(
-        anchor="w", padx=8, pady=(0, 8))
+    yield
 
+    flight_card = card(tf)
+    flight_card.pack(fill="x", padx=8, pady=6)
+    animate = ctk.BooleanVar(value=settings.get("launch_flight", True))
+    def save_flight():
+        settings["launch_flight"] = animate.get()
+        theme_mod.save_settings(settings)
+    ctk.CTkSwitch(flight_card, text="Показывать полёт над побережьем при запуске",
+                  variable=animate, command=save_flight, progress_color=PINK,
+                  button_color=TEXT).pack(anchor="w", padx=18, pady=14)
     preset_card = card(tf)
     preset_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(preset_card, text="ТЕМЫ (пресеты + палитры обложки)",
+    ctk.CTkLabel(preset_card, text="Цветовая тема",
                  text_color=TEXT,
-                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
+                 font=("Segoe UI Semibold", 16)).pack(anchor="w", padx=20,
                                                      pady=(12, 4))
     pr_row = ctk.CTkFrame(preset_card, fg_color="transparent")
     pr_row.pack(padx=20, pady=4)
     for key, pr in theme_mod.PRESETS.items():
         ctk.CTkButton(pr_row, text=pr["title"].split(" (")[0],
-                      width=130, height=40,
+                      width=98, height=36,
                       fg_color=pr["accent"], hover_color=pr["accent2"],
                       text_color="#0b0a18",
-                      command=lambda k=key: (
+                      command=lambda k=key, pr_cover=pr["cover"].split(":")[-1]: (
                           settings.update({"theme": k,
-                                           "custom_colors": {}}),
+                                           "custom_colors": {}, "cover_palette": pr_cover}),
                           theme_mod.save_settings(settings),
                           restart_app())).pack(side="left", padx=6)
 
     color_card = card(tf)
     color_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(color_card, text="СВОИ ЦВЕТА", text_color=TEXT,
-                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
+    ctk.CTkLabel(color_card, text="Свои цвета", text_color=TEXT,
+                 font=("Segoe UI Semibold", 16)).pack(anchor="w", padx=20,
                                                      pady=(12, 4))
     color_row = ctk.CTkFrame(color_card, fg_color="transparent")
     color_row.pack(padx=20, pady=4)
@@ -1257,23 +1334,24 @@ def run_gui() -> None:
             settings.update({"theme": settings.get("theme", "vice"),
                              "custom_colors": cc2})
             theme_mod.save_settings(settings)
+            restart_app()
 
-    ctk.CTkButton(color_row, text="Акцент (розовый)", width=170,
+    ctk.CTkButton(color_row, text="Основной акцент", width=170,
                   command=lambda: pick_color("accent"),
-                  fg_color=PINK).pack(side="left", padx=6)
-    ctk.CTkButton(color_row, text="Второй (циан)", width=170,
+                  fg_color=PINK, text_color="#140B22").pack(side="left", padx=6)
+    ctk.CTkButton(color_row, text="Второй акцент", width=170,
                   command=lambda: pick_color("accent2"),
                   fg_color=CYAN, text_color="#0b0a18").pack(side="left",
                                                             padx=6)
-    ctk.CTkButton(color_row, text="Золото", width=140,
+    ctk.CTkButton(color_row, text="Третий акцент", width=130,
                   command=lambda: pick_color("gold"),
                   fg_color=GOLD, text_color="#0b0a18").pack(side="left",
                                                             padx=6)
 
     cover_card = card(tf)
     cover_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(cover_card, text="ОБЛОЖКА", text_color=TEXT,
-                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
+    ctk.CTkLabel(cover_card, text="Обложка кошелька", text_color=TEXT,
+                 font=("Segoe UI Semibold", 16)).pack(anchor="w", padx=20,
                                                      pady=(12, 4))
     cover_row = ctk.CTkFrame(cover_card, fg_color="transparent")
     cover_row.pack(padx=20, pady=4)
@@ -1283,12 +1361,11 @@ def run_gui() -> None:
                                        "sakura": "🌸"}[key], width=64,
                       height=44,
                       command=lambda k=key: (
-                          theme_mod.set_custom_cover.__self__ if False else
                           settings.update({"custom_cover": "",
-                                           "theme": k}),
+                                           "cover_palette": k}),
                           theme_mod.save_settings(settings),
                           restart_app())).pack(side="left", padx=4)
-    ctk.CTkButton(cover_row, text="📁 Своя картинка", width=180, height=44,
+    ctk.CTkButton(cover_row, text="Выбрать изображение", width=180, height=44,
                   command=lambda: pick_cover_file(), fg_color=PANEL2,
                   border_width=1, border_color=BORDER).pack(side="left",
                                                             padx=8)
@@ -1302,7 +1379,7 @@ def run_gui() -> None:
             try:
                 theme_mod.set_custom_cover(path)
                 settings["custom_cover"] = str(
-                    theme_mod.COVERS_DIR / ("cover" + Path(path).suffix))
+                    theme_mod.COVERS_DIR / ("cover" + Path(path).suffix.lower()))
                 theme_mod.save_settings(settings)
                 restart_app()
             except Exception as ex:
@@ -1310,9 +1387,8 @@ def run_gui() -> None:
 
     name_card = card(tf)
     name_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(name_card, text="ИМЯ КОШЕЛЬКА (локальное, видно в сайдбаре "
-                                 "и пуле)", text_color=TEXT,
-                 font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=20,
+    ctk.CTkLabel(name_card, text="Имя кошелька", text_color=TEXT,
+                 font=("Segoe UI Semibold", 16)).pack(anchor="w", padx=20,
                                                      pady=(12, 4))
     name_var = ctk.StringVar(
         value=settings.get("wallet_name", "My Vice Wallet"))
@@ -1328,51 +1404,48 @@ def run_gui() -> None:
     def save_name():
         settings["wallet_name"] = name_var.get().strip() or "My Vice Wallet"
         theme_mod.save_settings(settings)
-        wallet_name_lbl.configure(text="🏷 " + settings["wallet_name"])
+        wallet_name_lbl.configure(text=settings["wallet_name"])
         pool_name_var.set(settings["wallet_name"] + " Pool")
 
     ctk.CTkButton(name_card, text="Сохранить имя", command=save_name,
-                  fg_color=PINK, hover_color=PINK_DARK, height=36,
+                  fg_color=PINK, hover_color=PINK_DARK, text_color="#140B22", height=36,
                   width=180).pack(anchor="w", padx=20, pady=(0, 14))
+
+    yield
 
     # ============================ ABOUT PAGE ===================================
     af = page_about
-    ctk.CTkLabel(af, text="VICE CITY (VC)", font=("Segoe UI", 36, "bold"),
-                 text_color=GOLD).pack(pady=(26, 4))
-    for ln in (
-        "PoW: OctetHash v0.3 — 4 ГиБ датасет, re-key каждый блок, +2 ГиБ/год",
-        "Криптография: ML-DSA-65 (FIPS 204) — квантово-стойкая с рождения",
-        "Приватность: одноразовые адреса (ML-KEM), модель нот — Tier 1→2",
-        "Ретаргет: оконный ±4x, MTP(11), пол сложности — §9",
-        "",
-        "Спека: docs/pow.md · Крипта: docs/crypto.md",
-        "Репозиторий: github.com/helixn/octet",
+    about_cover = Panorama(af, cover, BG, BG)
+    about_cover.configure(height=round(190*work._get_widget_scaling()))
+    about_cover.pack(fill="x", padx=8, pady=(0, 6))
+    facts = card(af)
+    facts.pack(fill="x", padx=8, pady=6)
+    ctk.CTkLabel(facts, text="Vice City (VC)", text_color=TEXT,
+                 font=("Segoe UI Semibold", 20)).pack(anchor="w", padx=20, pady=(14, 4))
+    for label, value in (
+        ("Алгоритм", "OctetHash v0.3 · 4 ГиБ на старте, +0.5 ГиБ в год"),
+        ("Смена ключа", "Каждый блок"),
+        ("Подпись", "ML-DSA-65 · FIPS 204"),
+        ("Приватность", "Одноразовые адреса ML-KEM и модель нот · Tier 1–2"),
+        ("Сложность", "Оконный ретаргет ±4×, MTP(11), нижний порог · §9"),
+        ("Спецификации", "docs/pow.md   /   docs/crypto.md"),
+        ("Репозиторий", "github.com/helixn/octet"),
     ):
-        ctk.CTkLabel(af, text=ln, text_color=DIM,
-                     font=("Consolas", 12)).pack(pady=2)
+        row = ctk.CTkFrame(facts, fg_color="transparent")
+        row.pack(fill="x", padx=20, pady=4)
+        ctk.CTkLabel(row, text=label, width=130, anchor="w", text_color=DIM).pack(side="left")
+        ctk.CTkLabel(row, text=value, anchor="w", text_color=TEXT, wraplength=430,
+                     justify="left").pack(side="left")
 
-    def restart_app():
-        root.destroy()
-        run_gui()
+    show(first_page)
 
-    # custom user cover overrides the built-in banner
-    cover_file = theme_mod.active_cover_path(settings)
-    if cover_file is not None:
-        try:
-            custom_banner = ctk.CTkImage(Image.open(cover_file),
-                                         size=(1008, 175))
-            for wdg in root.pack_slaves():
-                if isinstance(wdg, ctk.CTkLabel) and wdg.cget("image"):
-                    wdg.configure(image=custom_banner)
-                    break
-        except Exception:
-            pass
+    def on_open():
+        refresh_balance()
+        poll_node()
+        refresh_pool_stats()
+        root.after_idle(refresh_notes)
 
-    show("💰  Кошелёк")
-    root.after(300, refresh_balance)
-    root.after(500, _update_priv_max)
-    refresh_pool_stats()
-    root.mainloop()
+    return on_open
 
 
 def main(argv: list[str]) -> int:

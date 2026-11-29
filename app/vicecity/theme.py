@@ -9,7 +9,6 @@ a Tier-2 roadmap item, not in this file's scope).
 """
 import os
 import json
-import json
 import shutil
 from pathlib import Path
 
@@ -19,11 +18,11 @@ COVERS_DIR = CONFIG_DIR / "covers"
 
 PRESETS = {
     "vice": {
-        "title": "Vice City (GTA6)",
-        "accent": "#ff2d78", "accent2": "#00d9ff", "gold": "#ff6b35",
-        "bg": "#0a0e14", "panel": "#111820", "panel2": "#141b26",
-        "border": "#1a2332", "dim": "#8b95a1", "green": "#2ee6d6",
-        "red": "#ff4757",
+        "title": "Vice City",
+        "accent": "#FF3D9A", "accent2": "#00E5D4", "gold": "#FF7950",
+        "bg": "#100C24", "panel": "#1C1730", "panel2": "#29213F",
+        "border": "#403352", "dim": "#C1B5CF", "green": "#62E4B7",
+        "red": "#FF8597",
         "cover": "builtin:miami",
     },
     "abyss": {
@@ -66,6 +65,7 @@ BUILTIN_COVERS = list(PRESETS.keys())
 def load_settings() -> dict:
     defaults = {
         "theme": "vice",
+        "launch_flight": True,
         "custom_colors": {},       # overrides over the preset: hex fields
         "custom_cover": "",        # path to a user image, overrides preset
         "wallet_name": "My Vice Wallet",
@@ -115,6 +115,6 @@ def active_cover_path(s: dict) -> Path | None:
         p = Path(s["custom_cover"])
         if p.exists():
             return p
-    for f in COVERS_DIR.glob("cover.*"):
-        return f
+    if "cover_palette" not in s:
+        return next(COVERS_DIR.glob("cover.*"), None)
     return None
