@@ -2,6 +2,8 @@
 import hashlib
 import json
 import secrets
+import threading
+import time
 from urllib.error import HTTPError
 
 from dilithium_py.ml_dsa import ML_DSA_65
@@ -265,24 +267,68 @@ def closed_send(url, wallet, address, amount):
         note_commit = _closed_note_commit(recipient_vk, part, rho)
         outputs.append({"commit": note_commit, "amount": 0,
                         "note_commit": note_commit})
-        commitment = bytes.fromhex(note_commit)
+        # The journal slot carries FRESH RANDOM bytes, never the on-chain
+        # commit: after decrypting, the recipient recomputes the note commit
+        # from his own key + the opening, so no identifier is shared between
+        # the parcel journal and the chain. An observer cannot connect a
+        # parcel to any transaction at all.
+        slot = secrets.token_bytes(32)
         envelope = note_delivery.seal_opaque(recipient_ek, scope, 0,
-                                             commitment, part, rho)
+                                             slot, part, rho)
         decoy_rho = secrets.token_bytes(32)
         decoy_commit = note_delivery.note_commitment(scope, self_owner, 0, decoy_rho)
         decoy = note_delivery.seal_opaque(self_delivery.delivery_pk, scope, 1,
                                           decoy_commit, 0, decoy_rho)
         parcels.append(note_delivery.build_parcel(
-            _closed_payment(scope, commitment, envelope, decoy_commit, decoy),
+            _closed_payment(scope, slot, envelope, decoy_commit, decoy),
             (envelope, decoy)))
     if total - amount > 0:
         outputs.append({"commit": owner, "amount": total - amount})
     txid, tx = signed_transaction(url, wallet, inputs, outputs)
     accepted = http_json(url + "/api/tx", tx, timeout=15)["accepted"]
-    for parcel in parcels:
-        delivery_mailbox.publish(url, parcel)
+    # Cover traffic: extra parcels with random openings. Real and padding are
+    # byte-indistinguishable, so the parcel count no longer reveals how many
+    # notes the payment created.
+    for _ in range(_random.randint(1, 3)):
+        parcels.append(_junk_parcel(self_delivery, scope))
+    _schedule_parcels(url, parcels)
     return accepted, {"protocol": "vice-closed-v1", "funding_txid": txid,
-                      "parts": parts, "parcels": len(parcels)}
+                      "parts": parts, "parcels": len(parcels), "delayed": True}
+
+
+def _junk_parcel(delivery, scope) -> bytes:
+    """Valid-format parcel sealed to ourselves with random slots and zero
+    values — decrypts to a no-op for us, to nothing for anyone else."""
+    rho = secrets.token_bytes(32)
+    envelope = note_delivery.seal_opaque(delivery.delivery_pk, scope, 0,
+                                         secrets.token_bytes(32), 0, rho)
+    decoy_commit = note_delivery.note_commitment(scope, delivery.owner(scope),
+                                                 0, secrets.token_bytes(32))
+    decoy = note_delivery.seal_opaque(delivery.delivery_pk, scope, 1,
+                                      decoy_commit, 0, secrets.token_bytes(32))
+    return note_delivery.build_parcel(
+        _closed_payment(scope, secrets.token_bytes(32), envelope,
+                        decoy_commit, decoy), (envelope, decoy))
+
+
+def _schedule_parcels(url, parcels) -> None:
+    """Publish in shuffled order after INDEPENDENT random delays (3-60 s
+    measured from a common start), so the journal cannot be paired with the
+    funding transaction by timing and the last parcel still arrives within a
+    minute rather than after N stacked sleeps."""
+    def worker():
+        start = time.monotonic()
+        pending = sorted(parcels, key=lambda _p: _random.uniform(3.0, 60.0))
+        deadlines = [_random.uniform(3.0, 60.0) for _ in pending]
+        for parcel, delay in zip(pending, deadlines):
+            time.sleep(max(0.0, start + delay - time.monotonic()))
+            for attempt in range(4):
+                try:
+                    delivery_mailbox.publish(url, parcel)
+                    break
+                except (OSError, ValueError):
+                    time.sleep(10 * (attempt + 1))
+    threading.Thread(target=worker, daemon=True).start()
 
 
 def closed_scan(url, wallet):
@@ -306,10 +352,18 @@ def closed_scan(url, wallet):
             continue
         for opening in openings:
             if opening.value <= 0:
-                continue  # the sender's decoy envelope
+                continue  # decoy and padding envelopes open to a no-op
+            # The journal slot is random noise by design; the real note
+            # commit is recomputed from OUR key and the decrypted opening.
             rho = opening.randomness
             commit = _closed_note_commit(wallet["vk"], opening.value, rho)
-            if commit != opening.commitment.hex() or commit in known:
+            if commit in known:
+                continue
+            # The opening alone proves nothing: anyone can seal an envelope to
+            # our delivery key. Accept the note only once its commitment is
+            # really in the on-chain note tree; while the funding tx is still
+            # unmined a later scan picks the parcel up again from the journal.
+            if note_path(url, commit) is None:
                 continue
             wallet_core.add_note(commit, my_vk_hex, opening.value,
                                  rho.hex(), _closed_derive_r(rho).hex())

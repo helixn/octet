@@ -82,18 +82,21 @@ def main():
         assert accepted, "node rejected closed transaction"
         print(f"closed tx accepted: {info['funding_txid'][:12]}… parts={info['parts']}")
 
-        # 2) Journal carries exactly `parcels` sealed publications.
-        feed = http_json(NODE + "/api/v1/shielded/parcels?after=0&limit=32")
-        assert feed["next"] == info["parcels"], (feed["next"], info["parcels"])
-        print("sealed parcels on node:", feed["next"])
-
-        # 3) Wait for the funding block, then Bob scans the journal.
+        # 2) Wait for the funding block; parcels arrive with random 3-60 s
+        # delays plus padding, so Bob's scan polls until everything lands.
         assert wait_until(lambda: not http_json(NODE + "/api/info")["mempool"]), \
             "funding tx not mined"
-        received = transfers.closed_scan(NODE, bob)
+        received = []
+        deadline = time.time() + 220
+        while sum(n["amount"] for n in received) < 10 and time.time() < deadline:
+            received += transfers.closed_scan(NODE, bob)
+            time.sleep(5)
         total = sum(n["amount"] for n in received)
-        print(f"bob scanned: {len(received)} notes, total {total} VC")
+        feed = http_json(NODE + "/api/v1/shielded/parcels?after=0&limit=32")
+        print(f"bob scanned: {len(received)} notes, total {total} VC; "
+              f"journal holds {feed['next']} parcels (real + padding)")
         assert len(received) == len(info["parts"]) and total == 10
+        assert feed["next"] > len(info["parts"]), "padding parcels missing"
         assert transfers.closed_scan(NODE, bob) == [], "rescan must not duplicate"
         assert transfers.closed_scan(NODE, carol) == [], "stranger found notes"
 

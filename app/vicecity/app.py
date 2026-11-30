@@ -704,8 +704,8 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
                 elif sending_closed:
                     _, info = transfers.closed_send(url, wallet, dest, amount)
                     result.put((f"Закрытый перевод {amount} VC: ноты на ключе получателя, "
-                                f"{info['parcels']} шифрованных посылок на ноде · "
-                                f"{info['funding_txid'][:12]}…", GREEN))
+                                f"{info['parcels']} шифрованных посылок уходят на ноду "
+                                f"с задержкой · {info['funding_txid'][:12]}…", GREEN))
                     return
                 else:
                     txid = transfers.transfer(url, wallet, amount, dest if action == "send" else None)
