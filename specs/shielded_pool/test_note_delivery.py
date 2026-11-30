@@ -167,6 +167,19 @@ def test_envelope_is_randomized(wallets):
     assert cm == cm_again and first != second  # same note, indistinguishable ciphertexts
 
 
+def test_opaque_envelopes_roundtrip():
+    ek, dk = nd.generate_delivery_keys()
+    other_ek, other_dk = nd.generate_delivery_keys()
+    commitment = pm.digest(b"vice-note-standin", bytes(32))
+    rho = secrets.token_bytes(32)
+    envelope = nd.seal_opaque(ek, SCOPE, 0, commitment, 7, rho)
+    assert len(envelope) == nd.ENVELOPE_SIZE
+    assert nd.open_opaque(dk, SCOPE, 0, commitment, envelope) == (7, rho)
+    assert nd.open_opaque(other_dk, SCOPE, 0, commitment, envelope) is None
+    assert nd.open_opaque(dk, SCOPE, 0, pm.digest(b"other", bytes(32)),
+                          envelope) is None
+
+
 # ------------------------------------------------------------ parcels
 
 def test_two_wallets_receive_their_own_notes(wallets):

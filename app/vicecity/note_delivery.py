@@ -218,14 +218,8 @@ def seal_note_for_address(address: str, scope: bytes, index: int,
     return encrypt_envelope(delivery_pk, scope, index, owner, value, randomness)
 
 
-def open_envelope(delivery_sk: bytes, scope: bytes, index: int, commitment: bytes,
-                  owner: bytes, envelope: bytes) -> tuple[int, bytes] | None:
-    """Trial-decrypt one envelope for this wallet; None when it is not ours.
-
-    A wrong decapsulation key yields an unrelated ML-KEM shared secret
-    (implicit rejection), so the AEAD tag fails; the commitment recomputation
-    guards against a tag collision on someone else's note.
-    """
+def _decrypt_envelope(delivery_sk: bytes, scope: bytes, index: int,
+                      commitment: bytes, envelope: bytes) -> tuple[int, bytes] | None:
     if len(envelope) != ENVELOPE_SIZE:
         return None
     try:
@@ -237,12 +231,59 @@ def open_envelope(delivery_sk: bytes, scope: bytes, index: int, commitment: byte
             nonce, envelope[MLKEM768_CT + GCM_NONCE:], context)
     except (InvalidTag, ValueError, TypeError):
         return None
-    value = int.from_bytes(plain[:8], "little")
-    randomness = plain[8:]
+    return int.from_bytes(plain[:8], "little"), plain[8:]
+
+
+def open_envelope(delivery_sk: bytes, scope: bytes, index: int, commitment: bytes,
+                  owner: bytes, envelope: bytes) -> tuple[int, bytes] | None:
+    """Trial-decrypt one envelope for this wallet; None when it is not ours.
+
+    A wrong decapsulation key yields an unrelated ML-KEM shared secret
+    (implicit rejection), so the AEAD tag fails; the commitment recomputation
+    guards against a tag collision on someone else's note.
+    """
+    opened = _decrypt_envelope(delivery_sk, scope, index, commitment, envelope)
+    if opened is None:
+        return None
+    value, randomness = opened
     if not hmac.compare_digest(note_commitment(scope, owner, value, randomness),
                                commitment):
         return None
     return value, randomness
+
+
+# ---------------- opaque commitments (Tier 2 note openings, 1156-byte fit)
+
+def seal_opaque(delivery_pk: bytes, scope: bytes, index: int, commitment: bytes,
+                value: int, randomness: bytes) -> bytes:
+    """Seal (value, randomness) bound to an arbitrary commitment.
+
+    Used for live Tier 2 notes whose opening spans rho+r (64 bytes) while the
+    envelope carries 32: the sender derives r from rho (see transfers.py), so
+    the recipient reconstructs the full opening from one 32-byte secret. The
+    commitment slot itself binds ciphertext to payment; ownership is proven
+    on-chain by the spend signature, not recomputed here.
+    """
+    _word(scope)
+    if len(delivery_pk) != MLKEM768_EC:
+        raise ValueError("wrong delivery public key length")
+    _u64(value)
+    _word(randomness)
+    _word(commitment)
+    shared_secret, encapsulated = _KEM.encaps(EncapsKey.from_bytes(delivery_pk))
+    nonce = secrets.token_bytes(GCM_NONCE)
+    context = envelope_context(scope, index, commitment)
+    body = AESGCM(hkdf_sha256(shared_secret, nonce, context)).encrypt(
+        nonce, _u64(value) + randomness, context)
+    envelope = encapsulated + nonce + body
+    if len(envelope) != ENVELOPE_SIZE:
+        raise AssertionError("envelope size drifted")
+    return envelope
+
+
+def open_opaque(delivery_sk: bytes, scope: bytes, index: int, commitment: bytes,
+                envelope: bytes) -> tuple[int, bytes] | None:
+    return _decrypt_envelope(delivery_sk, scope, index, commitment, envelope)
 
 
 # ---------------------------------------------------------------- parcels
@@ -312,6 +353,14 @@ class DeliveryWallet:
         nullifier_key = derive_nullifier_key(bytes.fromhex(wallet["sk_hex"]))
         return cls(vk, nullifier_key, delivery_pk, delivery_sk)
 
+    @classmethod
+    def from_runtime(cls, wallet: dict) -> "DeliveryWallet":
+        """Runtime wallet dict (vk/sk as bytes, delivery keys as hex)."""
+        delivery_pk = bytes.fromhex(wallet["delivery_pk_hex"])
+        delivery_sk = bytes.fromhex(wallet["delivery_sk_hex"])
+        nullifier_key = derive_nullifier_key(wallet["sk"])
+        return cls(wallet["vk"], nullifier_key, delivery_pk, delivery_sk)
+
     def owner(self, scope: bytes) -> bytes:
         return owner_id(scope, self.vk, self.nullifier_key, self.delivery_pk)
 
@@ -321,6 +370,44 @@ class DeliveryWallet:
 
 
 def receive_parcel(wallet_delivery: DeliveryWallet, raw: bytes) -> list[Opening]:
+    """Trial-open both envelopes of a parcel for this wallet; [] when none match."""
+    payment, envelopes = parse_parcel(raw)
+    scope = payment[P_SCOPE:P_SCOPE + 32]
+    owner = wallet_delivery.owner(scope)
+    openings = []
+    for index, envelope in enumerate(envelopes):
+        commitment = payment[P_OUT0 + OUTPUT_STRIDE * index:
+                             P_OUT0 + OUTPUT_STRIDE * index + 32]
+        opened = open_envelope(wallet_delivery.delivery_sk, scope, index,
+                               commitment, owner, envelope)
+        if opened is not None:
+            openings.append(Opening(index, opened[0], opened[1], commitment))
+    return openings
+
+
+class OpaqueOpening(NamedTuple):
+    index: int
+    value: int
+    randomness: bytes
+    commitment: bytes  # opaque slot value the envelope was bound to
+
+
+def receive_opaque_parcel(wallet_delivery: DeliveryWallet,
+                          raw: bytes) -> list[OpaqueOpening]:
+    """Like receive_parcel but for opaque-commitment parcels (Tier 2 notes):
+    authenticity comes from the AEAD tag; the caller validates the commitment
+    format (a live vice-note commit must recompute from the opening)."""
+    payment, envelopes = parse_parcel(raw)
+    scope = payment[P_SCOPE:P_SCOPE + 32]
+    openings = []
+    for index, envelope in enumerate(envelopes):
+        commitment = payment[P_OUT0 + OUTPUT_STRIDE * index:
+                             P_OUT0 + OUTPUT_STRIDE * index + 32]
+        opened = open_opaque(wallet_delivery.delivery_sk, scope, index,
+                             commitment, envelope)
+        if opened is not None:
+            openings.append(OpaqueOpening(index, opened[0], opened[1], commitment))
+    return openings
     """Trial-open both envelopes of a parcel for this wallet; [] when none match."""
     payment, envelopes = parse_parcel(raw)
     scope = payment[P_SCOPE:P_SCOPE + 32]

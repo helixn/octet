@@ -3,8 +3,12 @@ from PyInstaller.utils.hooks import collect_all
 
 datas = [('app/vicecity/assets', 'vicecity_assets')]
 binaries = []
-hiddenimports = ['wallet_core', 'mining_core', 'art', 'gpu_miner', 'pool', 'theme', 'psutil_free_specs', 'coast_ui', 'transfers', 'dilithium_py.ml_dsa']
+hiddenimports = ['wallet_core', 'mining_core', 'art', 'gpu_miner', 'pool', 'theme', 'psutil_free_specs', 'coast_ui', 'transfers', 'dilithium_py.ml_dsa', 'note_delivery', 'delivery_mailbox']
 tmp_ret = collect_all('customtkinter')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('mlkem')
+datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
+tmp_ret = collect_all('cryptography')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]
 tmp_ret = collect_all('qrcode')
 datas += tmp_ret[0]; binaries += tmp_ret[1]; hiddenimports += tmp_ret[2]

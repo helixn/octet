@@ -160,11 +160,16 @@ def load_or_create_wallet() -> dict:
 
 
 def save_wallet(w: dict) -> None:
-    WALLET_FILE.write_text(json.dumps({
+    data = {
         "vk_hex": w["vk"].hex(),
         "sk_hex": w["sk"].hex(),
         "created": w["created"],
-    }, indent=2), encoding="utf-8")
+    }
+    # Closed-pool delivery keypair (ML-KEM-768): part of the wallet backup.
+    for field in ("delivery_pk_hex", "delivery_sk_hex"):
+        if w.get(field):
+            data[field] = w[field]
+    WALLET_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
     try:  # keep prying eyes off the seed file where the OS supports it
         os.chmod(WALLET_FILE, 0o600)
     except OSError:

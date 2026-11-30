@@ -6,6 +6,8 @@ from urllib.error import HTTPError
 
 from dilithium_py.ml_dsa import ML_DSA_65
 
+import delivery_mailbox
+import note_delivery
 import wallet_core
 from gpu_miner import http_json
 
@@ -199,6 +201,121 @@ def private_transfer(url, wallet, recipient_vk_hex, amount):
     }
     accepted = http_json(url + "/api/tx", tx, timeout=15)["accepted"]
     return accepted, opening
+
+
+def _closed_derive_r(rho: bytes) -> bytes:
+    """The envelope carries 32 random bytes; a vice-note needs rho+r (64).
+    r is derived from rho so one opening secret fits the fixed envelope."""
+    return hashlib.blake2b(b"vice-note-r" + rho, digest_size=32).digest()
+
+
+def _closed_note_commit(recipient_vk: bytes, amount: int, rho: bytes) -> str:
+    r = _closed_derive_r(rho)
+    return hashlib.blake2b(b"vice-note" + recipient_vk
+                           + amount.to_bytes(8, "little") + rho + r,
+                           digest_size=32).hexdigest()
+
+
+def _closed_payment(scope: bytes, commitment: bytes, env0: bytes,
+                    decoy_commitment: bytes, env1: bytes) -> bytes:
+    payment = bytearray(232)
+    payment[0:32] = scope
+    payment[96:128] = commitment
+    payment[128:160] = note_delivery.envelope_hash(env0)
+    payment[160:192] = decoy_commitment
+    payment[192:224] = note_delivery.envelope_hash(env1)
+    return bytes(payment)
+
+
+def closed_send(url, wallet, address, amount):
+    """Closed transfer to a vcp1 shielded address.
+
+    Chain side: opaque note outputs locked to the recipient's key, split into
+    2-5 random denominations (like private_transfer). Delivery side: one
+    encrypted parcel per note through the node journal — the recipient and
+    the per-note amount are visible to no one but the two wallets. Each
+    parcel carries a decoy envelope for the sender so all publications look
+    identical. Found notes open into notes.json (closed_scan), then the
+    regular Раскрыть operation spends them."""
+    if amount <= 0:
+        raise ValueError("Выберите сумму больше нуля.")
+    scope, recipient_vk, _nk_hash, recipient_ek = \
+        note_delivery.decode_shielded_address(
+            address, note_delivery.EXPERIMENTAL_SCOPE)
+    if not wallet.get("delivery_pk_hex"):
+        raise ValueError("В кошельке нет ключа доставки — обновите кошелёк.")
+    owner = hashlib.blake2b(wallet["vk"], digest_size=32).hexdigest()
+    coins = http_json(url + "/api/utxos?commit=" + owner, timeout=5)["utxos"]
+    total = 0
+    inputs = []
+    for coin in sorted(coins, key=lambda u: u["amount"], reverse=True)[:50]:
+        inputs.append({"prev_txid": coin["prev_txid"], "out_index": coin["out_index"]})
+        total += coin["amount"]
+        if total >= amount:
+            break
+    if total < amount:
+        raise ValueError(f"Доступно {total} VC, нужно {amount} VC.")
+    self_delivery = note_delivery.DeliveryWallet.from_runtime(wallet)
+    self_owner = self_delivery.owner(scope)
+    parts = _random_split(amount, min_parts=2, max_parts=5)
+    outputs = []
+    parcels = []
+    for part in parts:
+        rho = secrets.token_bytes(32)
+        note_commit = _closed_note_commit(recipient_vk, part, rho)
+        outputs.append({"commit": note_commit, "amount": 0,
+                        "note_commit": note_commit})
+        commitment = bytes.fromhex(note_commit)
+        envelope = note_delivery.seal_opaque(recipient_ek, scope, 0,
+                                             commitment, part, rho)
+        decoy_rho = secrets.token_bytes(32)
+        decoy_commit = note_delivery.note_commitment(scope, self_owner, 0, decoy_rho)
+        decoy = note_delivery.seal_opaque(self_delivery.delivery_pk, scope, 1,
+                                          decoy_commit, 0, decoy_rho)
+        parcels.append(note_delivery.build_parcel(
+            _closed_payment(scope, commitment, envelope, decoy_commit, decoy),
+            (envelope, decoy)))
+    if total - amount > 0:
+        outputs.append({"commit": owner, "amount": total - amount})
+    txid, tx = signed_transaction(url, wallet, inputs, outputs)
+    accepted = http_json(url + "/api/tx", tx, timeout=15)["accepted"]
+    for parcel in parcels:
+        delivery_mailbox.publish(url, parcel)
+    return accepted, {"protocol": "vice-closed-v1", "funding_txid": txid,
+                      "parts": parts, "parcels": len(parcels)}
+
+
+def closed_scan(url, wallet):
+    """Decrypt every parcel on the node with this wallet's delivery key.
+    A genuine note re-derives to its own on-chain commitment, is stored like
+    import_note, and becomes spendable through the existing Раскрыть flow."""
+    if not wallet.get("delivery_sk_hex"):
+        raise ValueError("В кошельке нет ключа доставки — обновите кошелёк.")
+    delivery = note_delivery.DeliveryWallet.from_runtime(wallet)
+    my_vk_hex = wallet["vk"].hex()
+    known = {n["commit_hex"] for n in wallet_core.load_notes()}
+    found = []
+    for record in delivery_mailbox._feed(url):
+        if (not isinstance(record, str)
+                or len(record) != 2 * note_delivery.PARCEL_SIZE):
+            continue
+        try:
+            openings = note_delivery.receive_opaque_parcel(
+                delivery, bytes.fromhex(record))
+        except ValueError:
+            continue
+        for opening in openings:
+            if opening.value <= 0:
+                continue  # the sender's decoy envelope
+            rho = opening.randomness
+            commit = _closed_note_commit(wallet["vk"], opening.value, rho)
+            if commit != opening.commitment.hex() or commit in known:
+                continue
+            wallet_core.add_note(commit, my_vk_hex, opening.value,
+                                 rho.hex(), _closed_derive_r(rho).hex())
+            known.add(commit)
+            found.append({"commit_hex": commit, "amount": opening.value})
+    return found
 
 
 def import_note(opening: dict) -> list:

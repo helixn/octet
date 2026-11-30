@@ -203,6 +203,7 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
     import theme as theme_mod
     import wallet_core
     import transfers
+    import note_delivery
     import mining_core
     import gpu_miner as gm
     import pool as pool_mod
@@ -425,9 +426,11 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
         commit_var.set(commit_hex)
         addr_var.set(holder["w"]["address"])
         qr_label.configure(image=qr_image())
+        closed_addr_var.set(closed_keys_ready().address())
         bal_var.set("— VC")
         display_notes(None)
         send_info.configure(text="")
+        closed_info.configure(text="")
         copy_info.configure(text="Кошелёк обновлён", text_color=GREEN)
 
     def save_cold(cold):
@@ -612,6 +615,8 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
         state = "disabled" if busy else "normal"
         send_btn.configure(state=state)
         shield_btn.configure(state=state)
+        closed_send_btn.configure(state=state)
+        closed_scan_btn.configure(state=state)
         reveal_btn.configure(state="normal" if next_note and not busy else "disabled",
                              text=f"Раскрыть {next_note['amount']} VC" if next_note else "Раскрыть")
 
@@ -642,10 +647,19 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
             return
         wallet, url = holder["w"], node_url.get()
         amount, dest, note = int(send_amount_var.get()), to_commit.get().strip(), next_note
+        closed_dest = closed_to.get().strip()
+        if action == "closed" and not closed_dest:
+            closed_info.configure(text="Введите закрытый адрес получателя (vcp1…).",
+                                  text_color=DIM)
+            return
         busy = True
         balance_revision += 1
         controls()
-        send_info.configure(text="Проверяем и отправляем транзакцию…", text_color=DIM)
+        closed_label = action in ("closed", "closed_scan")
+        if closed_label:
+            closed_info.configure(text="Готовим закрытую операцию…", text_color=DIM)
+        else:
+            send_info.configure(text="Проверяем и отправляем транзакцию…", text_color=DIM)
         result = queue.Queue()
 
         def work():
@@ -653,6 +667,22 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
                 if action == "reveal":
                     txid = transfers.reveal(url, wallet, note)
                     label = f"Раскрытие {note['amount']} VC"
+                elif action == "closed":
+                    _, info = transfers.closed_send(url, wallet, closed_dest, amount)
+                    result.put((f"Закрытый перевод {amount} VC: ноты на ключе получателя, "
+                                f"{info['parcels']} шифрованных посылок на ноде · "
+                                f"{info['funding_txid'][:12]}…", GREEN))
+                    return
+                elif action == "closed_scan":
+                    received = transfers.closed_scan(url, wallet)
+                    if received:
+                        total_found = sum(n["amount"] for n in received)
+                        result.put((f"Закрытые получения: {len(received)} "
+                                    f"нот на {total_found} VC — они в списке нот ниже",
+                                    CYAN))
+                    else:
+                        result.put(("Новых закрытых доставок нет", DIM))
+                    return
                 else:
                     txid = transfers.transfer(url, wallet, amount, dest if action == "send" else None)
                     label = ("Перевод" if action == "send" else "Экранирование") + f" {amount} VC"
@@ -677,7 +707,10 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
             next_note = None
             controls()
             if wallet is holder["w"] and url == node_url.get():
-                send_info.configure(text=message, text_color=color)
+                if closed_label:
+                    closed_info.configure(text=message, text_color=color)
+                else:
+                    send_info.configure(text=message, text_color=color)
             refresh_balance()
 
         threading.Thread(target=work, daemon=True).start()
@@ -703,6 +736,58 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
     send_info = ctk.CTkLabel(send_card, text="", height=18, text_color=TEXT,
                              font=("Segoe UI", 12), wraplength=480, justify="left")
     send_info.pack(anchor="w", padx=20, pady=(0, 8))
+
+    # ------------------------ closed wallet ------------------------------------
+    closed_card = card(wf)
+    closed_card.pack(fill="x", padx=8, pady=6)
+    ctk.CTkLabel(closed_card, text="Закрытый кошелёк", text_color=TEXT,
+                 font=("Segoe UI Semibold", 17)).pack(anchor="w", padx=20, pady=(12, 0))
+    ctk.CTkLabel(closed_card, text="Перевод по закрытому адресу: нота создаётся на ключ "
+                 "получателя и расходуется только им. Доставка шифруется (ML-KEM-768 + "
+                 "AES-GCM) — наблюдатель не видит ни получателя, ни суммы нот.",
+                 text_color=DIM, font=("Segoe UI", 12), wraplength=520,
+                 justify="left").pack(anchor="w", padx=20, pady=(4, 0))
+    closed_info = ctk.CTkLabel(closed_card, text="", height=18, text_color=TEXT,
+                               font=("Segoe UI", 12), wraplength=480, justify="left")
+
+    def closed_keys_ready():
+        if note_delivery.ensure_delivery_keys(holder["w"]):
+            wallet_core.save_wallet(holder["w"])
+        return note_delivery.DeliveryWallet.from_runtime(holder["w"])
+
+    closed_addr_var = ctk.StringVar(value=closed_keys_ready().address())
+    addr_row_closed = ctk.CTkFrame(closed_card, fg_color="transparent")
+    addr_row_closed.pack(fill="x", padx=20, pady=4)
+    def copy_closed_address():
+        root.clipboard_clear()
+        root.clipboard_append(closed_addr_var.get())
+        closed_info.configure(text="Закрытый адрес скопирован", text_color=GREEN)
+    ctk.CTkButton(addr_row_closed, text="", image=copy_icon, width=32, height=30,
+                  fg_color=PANEL2, hover_color=BORDER,
+                  command=copy_closed_address).pack(side="right", padx=(6, 0))
+    ctk.CTkEntry(addr_row_closed, textvariable=closed_addr_var, state="readonly",
+                 font=("Consolas", 12), height=30, border_color=BORDER,
+                 fg_color=PANEL2).pack(fill="x", expand=True)
+    ctk.CTkLabel(closed_card, text="Закрытый адрес получателя (vcp1…)", text_color=DIM
+                 ).pack(anchor="w", padx=20, pady=(4, 0))
+    closed_to = ctk.StringVar()
+    ctk.CTkEntry(closed_card, textvariable=closed_to, font=("Consolas", 12),
+                 fg_color=PANEL2, border_color=BORDER).pack(fill="x", padx=20, pady=4)
+    closed_actions = ctk.CTkFrame(closed_card, fg_color="transparent")
+    closed_actions.pack(fill="x", padx=20, pady=(4, 6))
+    closed_send_btn = ctk.CTkButton(closed_actions, text="Закрытый перевод",
+                                    command=lambda: submit("closed"),
+                                    fg_color=PINK, hover_color=PINK_DARK,
+                                    text_color="#140B22",
+                                    font=("Segoe UI", 14, "bold"), height=40, width=165)
+    closed_send_btn.pack(side="left", padx=(0, 7))
+    closed_scan_btn = ctk.CTkButton(closed_actions, text="Проверить доставки",
+                                    command=lambda: submit("closed_scan"),
+                                    fg_color=PANEL2, hover_color=BORDER,
+                                    border_color=BORDER, border_width=1,
+                                    text_color=CYAN, height=40, width=165)
+    closed_scan_btn.pack(side="left")
+    closed_info.pack(anchor="w", padx=20, pady=(0, 8))
 
     # ============================ MINING PAGE ==================================
     mf = page_mining
