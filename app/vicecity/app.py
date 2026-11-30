@@ -630,8 +630,6 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
         state = "disabled" if busy else "normal"
         send_btn.configure(state=state)
         closed_btn.configure(state=state)
-        reveal_btn.configure(state="normal" if next_note and not busy else "disabled",
-                             text=f"Раскрыть {next_note['amount']} VC" if next_note else "Раскрыть")
 
     def display_notes(inventory):
         nonlocal next_note
@@ -651,6 +649,8 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
                                  ("unconfirmed", "Нет подтверждения этой ноды")):
                 if totals[state]:
                     parts.append(f"{label}: {totals[state]} VC")
+            if next_note:
+                parts.append("нажмите, чтобы раскрыть")
             notes_lbl.configure(text="   ·   ".join(parts), text_color=CYAN if next_note else DIM)
         controls()
 
@@ -661,19 +661,21 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
         closed_mode = on
         to_commit.set("")
         if on:
+            closed_btn.configure(text="Раскрыть перевод",
+                                 fg_color=TEXT, hover_color=TEXT, text_color="#140B22",
+                                 border_width=0, font=("Segoe UI", 14, "bold"))
             recv_lbl.configure(text="Закрытый адрес получателя (vcp1…)")
             send_hint.configure(text="Закрытый режим: «Отправить VC» создаст ноты на ключе "
                                      "получателя и зашифрует доставку — сумм и адрес "
                                      "получателя наблюдатель не увидит.", text_color=CYAN)
-            closed_btn.configure(fg_color=TEXT, hover_color=TEXT, text_color="#140B22",
-                                 border_width=0, font=("Segoe UI", 14, "bold"))
         else:
+            closed_btn.configure(text="Закрыть перевод",
+                                 fg_color=PANEL2, hover_color=BORDER, text_color=TEXT,
+                                 border_width=1, font=("Segoe UI", 14))
             recv_lbl.configure(text="Код получателя (только для отправки)")
             send_hint.configure(text="Экранирование создаёт ноту на выбранную сумму. "
                                      "Раскрытие возвращает одну ноту целиком на ваш баланс.",
                                 text_color=DIM)
-            closed_btn.configure(fg_color=PANEL2, hover_color=BORDER, text_color=TEXT,
-                                 border_width=1, font=("Segoe UI", 14))
 
     def submit(action):
         nonlocal busy, next_note, balance_revision
@@ -739,20 +741,17 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
     actions.pack(fill="x", padx=20, pady=(4, 6))
     send_btn = ctk.CTkButton(actions, text="Отправить VC", command=lambda: submit("send"),
                              fg_color=PINK, hover_color=PINK_DARK, text_color="#140B22",
-                             font=("Segoe UI", 14, "bold"), height=40, width=135)
+                             font=("Segoe UI", 14, "bold"), height=40, width=180)
     closed_btn = ctk.CTkButton(actions, text="Закрыть перевод",
                                command=lambda: set_closed_mode(not closed_mode),
                                fg_color=PANEL2, hover_color=BORDER, border_color=BORDER,
-                               border_width=1, text_color=TEXT, height=40, width=133)
-    reveal_btn = ctk.CTkButton(actions, text="Раскрыть", command=lambda: submit("reveal"),
-                               fg_color=PANEL2, hover_color=BORDER, border_color=BORDER,
-                               border_width=1, text_color=CYAN, height=40, width=138,
-                               state="disabled")
-    for col, button in enumerate((send_btn, closed_btn, reveal_btn)):
-        button.grid(row=0, column=col, sticky="ew", padx=(0, 7 if col < 2 else 0))
+                               border_width=1, text_color=TEXT, height=40, width=180)
+    for col, button in enumerate((send_btn, closed_btn)):
+        button.grid(row=0, column=col, sticky="ew", padx=(0, 7 if col == 0 else 0))
     notes_lbl = ctk.CTkLabel(send_card, text="Проверяем ноты…", text_color=DIM,
                              font=("Segoe UI", 12), wraplength=480, justify="left")
     notes_lbl.pack(anchor="w", padx=20)
+    notes_lbl.bind("<Button-1>", lambda _e: submit("reveal"))
     send_info = ctk.CTkLabel(send_card, text="", height=18, text_color=TEXT,
                              font=("Segoe UI", 12), wraplength=480, justify="left")
     send_info.pack(anchor="w", padx=20, pady=(0, 8))
