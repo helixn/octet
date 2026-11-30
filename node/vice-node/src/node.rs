@@ -24,48 +24,20 @@ fn now() -> u64 {
 //   [4..236)   payment (232 B): envelope digests at 128..160 and 192..224
 //   [236..1392)  envelope 0 (1156 B)
 //   [1392..2548) envelope 1 (1156 B)
-// envelope_digest(env) = BLAKE2b-256 digest with domain separator
-// "VC/pool-research/1\0", then for EACH of (tag, then each field in order):
-// len32le(bytes) || bytes. BLAKE2b streaming updates equal hashing the
-// concatenation, so we reuse vice_core::addr::blake2b_256 on a built buffer.
-pub(crate) const PARCEL_LEN: usize = 2548;
+// The digest scheme (domain-separated BLAKE2b-256, 4-byte-LE length
+// prefixes) lives in vice_core::pool so the pool, the envelope binding and
+// the predicate share ONE implementation.
+pub(crate) const PARCEL_LEN: usize = vice_core::pool::PARCEL_LEN;
 const PARCEL_MAX_RECORDS: usize = 65536;
 
-pub(crate) fn digest(tag: &[u8], fields: &[&[u8]]) -> [u8; 32] {
-    let mut buf: Vec<u8> = Vec::new();
-    buf.extend_from_slice(b"VC/pool-research/1\0");
-    for item in std::iter::once(tag).chain(fields.iter().copied()) {
-        buf.extend_from_slice(&(item.len() as u32).to_le_bytes());
-        buf.extend_from_slice(item);
-    }
-    vice_core::addr::blake2b_256(&buf)
-}
-
+#[cfg(test)]
 pub(crate) fn envelope_digest(env: &[u8]) -> [u8; 32] {
-    digest(b"envelope", &[env])
+    vice_core::pool::envelope_digest(env)
 }
 
 /// Strict parcel validation (no journal side effects) — callable from tests.
 pub(crate) fn validate_parcel(bytes: &[u8]) -> Result<(), String> {
-    if bytes.len() != PARCEL_LEN {
-        return Err(format!(
-            "parcel must be exactly {PARCEL_LEN} bytes, got {}",
-            bytes.len()
-        ));
-    }
-    if &bytes[0..4] != b"VCP1" {
-        return Err("bad parcel magic (expected VCP1)".into());
-    }
-    let payment = &bytes[4..236];
-    let env0 = &bytes[236..1392];
-    let env1 = &bytes[1392..2548];
-    if payment[128..160] != envelope_digest(env0) {
-        return Err("payment does not bind envelope 0".into());
-    }
-    if payment[192..224] != envelope_digest(env1) {
-        return Err("payment does not bind envelope 1".into());
-    }
-    Ok(())
+    vice_core::pool::validate_parcel(bytes)
 }
 
 pub struct NodeState {
@@ -73,12 +45,28 @@ pub struct NodeState {
     jobs: HashMap<String, Block>,
     note_tree: vice_core::notes::NoteMerkleTree,
     spent_nullifiers: std::collections::HashSet<String>,
+    /// Tier-3 shielded pool: tree + root window + nullifiers + budget.
+    /// Rebuilt ONLY from the canonical chain (apply_unchecked replay) —
+    /// never persisted separately, so a reorg can never desync it.
+    pool: vice_core::pool::PoolState,
+    /// M1 dry-run switch: skip risc0 receipt verification (the guest image
+    /// id is still a zero placeholder — see vice_core::proof::VC_POOL_GUEST_ID,
+    /// and risc0-zkvm does not build on this target). Default false; set only
+    /// by tests and local tooling via `set_pool_no_verify` — there is NO
+    /// RPC/p2p path that can flip it. (Not #[cfg(test)]: integration tests in
+    /// tests/ link the lib without cfg(test), and the M1 reorg/flow coverage
+    /// needs the bypass around the zero image id.)
+    pool_no_verify: bool,
     datadir: PathBuf,
     cache: Vec<Vec<u8>>,
     seed_epoch: Vec<u8>,
     blocks: Vec<Block>,
     utxo: UtxoSet,
     mempool: HashMap<String, Transaction>,
+    /// Candidate blocks whose parent is not in the canonical chain yet
+    /// (M1 orphan stash, bounded): lets a heavier fork arrive out of order
+    /// and still win the cumulative-work comparison.
+    orphans: HashMap<String, Block>, // block id -> block
     miner_commit: String,
     peers: Vec<String>,
     /// Shielded-parcel relay journal: fixed 2548-byte records, append-only.
@@ -99,17 +87,22 @@ impl NodeState {
             jobs: HashMap::new(),
             note_tree: vice_core::notes::NoteMerkleTree::new(),
             spent_nullifiers: std::collections::HashSet::new(),
+            pool: vice_core::pool::PoolState::new(&[0u8; 32]),
+            pool_no_verify: false,
             datadir,
             cache,
             seed_epoch,
             blocks: Vec::new(),
             utxo: UtxoSet::new(),
             mempool: HashMap::new(),
+            orphans: HashMap::new(),
             miner_commit,
             peers,
             shielded_parcels: Vec::new(),
             shielded_index: HashMap::new(),
         };
+        // load_or_genesis seeds the pool scope from the genesis block id
+        // before the first replay step
         st.load_or_genesis();
         st.load_shielded_journal();
         st
@@ -125,12 +118,18 @@ impl NodeState {
 
     fn load_or_genesis(&mut self) {
         if self.chain_path().exists() {
-            for line in std::fs::read_to_string(self.chain_path())
-                .expect("read chain")
-                .lines()
-            {
+            let raw = std::fs::read_to_string(self.chain_path())
+                .expect("read chain");
+            let mut first = true;
+            for line in raw.lines() {
                 let block: Block =
                     serde_json::from_str(line).expect("chain line");
+                if first {
+                    // pool scope binds to the genesis block id (SPEC-v2)
+                    self.pool =
+                        vice_core::pool::PoolState::new(&block.block_id());
+                    first = false;
+                }
                 self.apply_unchecked(&block);
             }
             println!(
@@ -152,13 +151,16 @@ impl NodeState {
                 vk: Vec::new(),
                 sig: Vec::new(),
                 note_spend: None,
+                proof_spend: None,
             }],
             outputs: vec![vice_core::tx::TxOut {
                 commit: hex::encode([0u8; 32]),
                 amount: subsidy,
                 note_commit: None,
+                pool_out: None,
             }],
             offer: None,
+            pool_payment: None,
         };
         let txids: Vec<[u8; 32]> = vec![coinbase.txid()];
         let header = BlockHeader {
@@ -174,6 +176,8 @@ impl NodeState {
             solution: hex::encode([0u8; 32]),
         };
         let genesis = Block { header, txs: vec![coinbase] };
+        // pool scope binds to the genesis block id (SPEC-v2)
+        self.pool = vice_core::pool::PoolState::new(&genesis.block_id());
         self.apply_unchecked(&genesis);
         self.persist(&genesis);
         println!(
@@ -206,12 +210,35 @@ impl NodeState {
         }
     }
 
+    /// Tier 3 pool updates: journal-derived nullifier burns, tree pushes
+    /// and budget deltas — re-derived from the block's txs (never from
+    /// cached side state), so replay IS the source of truth (M1 reorg rule:
+    /// the pool is rebuilt by the SAME replay as everything else).
+    /// MUST run after the block's outputs are in `utxo` and before its
+    /// inputs are spent (a deposit may consume an output of the same
+    /// block; its conservation needs the pre-spend amounts).
+    fn apply_pool_updates(&mut self, block: &Block) {
+        let mut touched = false;
+        for tx in block.txs.iter().skip(1) {
+            let tin = self.transparent_in_total(tx);
+            if let Some(plan) =
+                vice_core::pool::check_pool_tx(tx, &self.pool,
+                    &std::collections::HashSet::new(), tin)
+                    .expect("canonical pool tx")
+            {
+                self.pool.apply(&plan).expect("canonical pool plan");
+                touched = true;
+            }
+        }
+        self.pool.after_block(touched);
+    }
+
     fn apply_unchecked(&mut self, block: &Block) {
         for tx in &block.txs {
             let txid_hex = hex::encode(tx.txid());
             for (idx, out) in tx.outputs.iter().enumerate() {
-                if out.note_commit.is_some() {
-                    continue; // note outputs live in the tree
+                if out.note_commit.is_some() || out.pool_out.is_some() {
+                    continue; // note/pool outputs live in their own trees
                 }
                 self.utxo.insert(
                     (txid_hex.clone(), idx as u32),
@@ -219,9 +246,10 @@ impl NodeState {
                 );
             }
         }
+        self.apply_pool_updates(block);
         for tx in &block.txs {
             for input in &tx.inputs {
-                if input.note_spend.is_some() {
+                if input.note_spend.is_some() || input.proof_spend.is_some() {
                     continue;
                 }
                 if !tx.is_coinbase() {
@@ -328,6 +356,17 @@ impl NodeState {
         let mut in_total = 0u64;
         let mut spent = Vec::new();
         for input in &tx.inputs {
+            // Tier 3 proof-bound pool spend: no transparent value at all —
+            // ownership (pool-owner message signature) and the receipt are
+            // verified with the pool rules below; the nullifier rides in
+            // prev_txid so the mempool conflict guard covers it.
+            if input.proof_spend.is_some() {
+                if input.note_spend.is_some() {
+                    return Err("proof spend cannot combine a note spend".into());
+                }
+                spent.push((input.prev_txid.clone(), input.out_index));
+                continue;
+            }
             // Tier 2 note spend: ownership by opening + fresh nullifier
             if let Some(ns) = &input.note_spend {
                 let commit = ns.opening.commit();
@@ -364,11 +403,45 @@ impl NodeState {
             in_total += amount;
             spent.push(key);
         }
+        // ---- Tier-3 pool rules (mempool mirror of validate_block) -------
+        // cheap structure/journal/economics first, then the (expensive)
+        // full receipt verification: ~100 ms CPU is acceptable here because
+        // the tx-size cap already limits intake.
+        let pool_check = vice_core::pool::check_pool_tx(
+            &tx, &self.pool, &self.pending_pool_nullifiers(), in_total)?;
+        let pool_tx = pool_check.is_some();
+        if let Some(plan) = pool_check {
+            if let Some(ps) = &tx.inputs.first().and_then(|i| i.proof_spend.as_ref()) {
+                if vice_core::tx::verify_proof_spend_signature(&tx, &tx.inputs[0]) {
+                    self.pool_verify(&ps.payment, &ps.receipt)?;
+                } else {
+                    return Err("bad proof-spend owner signature".into());
+                }
+            }
+            // budget projection against the mempool: pending pool txs are
+            // applied to a scratch copy first (nullifier/anchor conflicts
+            // are covered by the pending set + the generic guard below)
+            let mut projected = self.pool.clone();
+            for other in self.mempool.values() {
+                let tin = self.transparent_in_total(other);
+                if let Ok(Some(p)) = vice_core::pool::check_pool_tx(
+                    other, &projected, &std::collections::HashSet::new(), tin)
+                {
+                    let _ = projected.apply(&p);
+                }
+            }
+            projected.total += plan.delta;
+            if projected.total < 0 {
+                return Err(format!(
+                    "pool budget would go negative: total {}", projected.total));
+            }
+        }
         let out_total: u64 = tx.outputs.iter().map(|o| o.amount).sum();
-        if out_total > in_total {
+        if !pool_tx && out_total > in_total {
             return Err(format!("overspend {in_total} -> {out_total}"));
         }
-        // mempool double-spend guard
+        // mempool double-spend guard (for pool spends this covers the
+        // journal nullifier: proof spends carry it in prev_txid)
         for other in self.mempool.values() {
             for a in &other.inputs {
                 if spent.contains(&(a.prev_txid.clone(), a.out_index)) {
@@ -378,6 +451,60 @@ impl NodeState {
         }
         self.mempool.insert(txid_hex.clone(), tx);
         Ok(txid_hex)
+    }
+
+    /// Transparent input total of a transaction against the current utxo
+    /// set — the amount the pool conservation rules use (note/proof
+    /// inputs carry no transparent value).
+    fn transparent_in_total(&self, tx: &Transaction) -> u64 {
+        tx.inputs
+            .iter()
+            .filter_map(|i| {
+                if i.note_spend.is_some() || i.proof_spend.is_some() {
+                    None
+                } else {
+                    self.utxo
+                        .get(&(i.prev_txid.clone(), i.out_index))
+                        .map(|(_, amount)| *amount)
+                }
+            })
+            .sum()
+    }
+
+    /// Pool nullifiers of transactions pending in the mempool.
+    fn pending_pool_nullifiers(&self) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        for tx in self.mempool.values() {
+            if let Some(ps) = tx.inputs.iter().find_map(|i| i.proof_spend.as_ref()) {
+                if let Ok(raw) = hex::decode(&ps.payment) {
+                    if raw.len() == 284 {
+                        out.insert(hex::encode(&raw[68..100]));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// TEST/local-tooling switch (see the field docs): lets flow and reorg
+    /// tests exercise every consensus rule AROUND the proof layer while the
+    /// guest image id is still a zero placeholder (M1). NEVER exposed over
+    /// RPC or p2p.
+    pub fn set_pool_no_verify(&mut self, yes: bool) {
+        self.pool_no_verify = yes;
+    }
+
+    /// Receipt verification entry point: real verification unless the
+    /// dry-run switch is on (then the journal layer only).
+    fn pool_verify(&self, payment_hex: &str, receipt_b64: &str)
+                   -> Result<[u8; 284], String> {
+        if self.pool_no_verify {
+            let raw = vice_core::proof::decode_payment_hex(payment_hex)?;
+            let mut out = [0u8; 284];
+            out.copy_from_slice(&raw);
+            return Ok(out);
+        }
+        vice_core::proof::verify_pool_payment(payment_hex, receipt_b64)
     }
 
     /// 2c: block template — coinbase (subsidy) + all mempool txs.
@@ -392,25 +519,55 @@ impl NodeState {
                 vk: Vec::new(),
                 sig: Vec::new(),
                 note_spend: None,
+                proof_spend: None,
             }],
             outputs: vec![vice_core::tx::TxOut {
                 commit: coinbase_commit.to_string(),
                 amount: subsidy,
                 note_commit: None,
+                pool_out: None,
             }],
             offer: None,
+            pool_payment: None,
         }];
         // greedy mempool packing under the block budget (skip oversize)
         let mut packed_bytes = serde_json::to_vec(&txs[0]).map(|v| v.len())
             .unwrap_or(0);
-        let mem: Vec<Transaction> = self.mempool.values().cloned().collect();
+        // deterministic order: txid-sorted mempool packing (block assembly
+        // must be reproducible across nodes)
+        let mut mem: Vec<Transaction> = self.mempool.values().cloned().collect();
+        mem.sort_by_key(|a| a.txid_hex());
+        // receipts are ~298 KB base64 each — cap pool txs per block
+        // (M0-b may revisit against measured receipt sizes)
+        let mut pool_tx_count = 0usize;
+        let mut pool_seq = self.pool.clone();
         for cand in mem {
+            // the pool check must run against the state AFTER the already
+            // packed pool txs (sequential in-block budgets/nullifiers)
+            let tin = self.transparent_in_total(&cand);
+            let plan = match vice_core::pool::check_pool_tx(
+                &cand, &pool_seq, &std::collections::HashSet::new(), tin)
+            {
+                Ok(plan) => plan,
+                Err(_) => continue, // stale since admission (aged anchor,
+                                    // spent nullifier) — pack without it
+            };
+            if plan.is_some()
+                && pool_tx_count >= vice_core::pool::MAX_POOL_TXS_PER_BLOCK {
+                continue;
+            }
             let sz = serde_json::to_vec(&cand).map(|v| v.len()).unwrap_or(usize::MAX);
             if packed_bytes + sz <= self.params.max_block_bytes - 2048 {
                 packed_bytes += sz;
+                if let Some(plan) = plan {
+                    let _ = pool_seq.apply(&plan); // check above validated it
+                    pool_tx_count += 1;
+                }
                 txs.push(cand);
             }
         }
+        // proof txs need no template-side re-check: accept_tx admitted them
+        // through exactly the pool_verify the eventual accept_block applies
         let txids: Vec<[u8; 32]> = txs.iter().map(|t| t.txid()).collect();
         let seed_block = block_seed(&self.tip_solution(), height);
         let mut timestamp = now();
@@ -484,6 +641,7 @@ impl NodeState {
                 commit: fc.to_string(),
                 amount: fee_amount,
                 note_commit: None,
+                pool_out: None,
             });
             let txids: Vec<[u8; 32]> =
                 block.txs.iter().map(|t| t.txid()).collect();
@@ -536,6 +694,10 @@ impl NodeState {
             .expect("32 B");
         let mtp = self.mtp();
         let window_start_ts = self.window_start_ts();
+        let validate_payment = |payment_hex: &str, receipt_b64: &str|
+            -> Result<[u8; 284], String> {
+            self.pool_verify(payment_hex, receipt_b64)
+        };
         let next_utxo = validate_block(
             &block,
             &self.params,
@@ -552,21 +714,164 @@ impl NodeState {
             &self.utxo,
             &self.note_tree,
             &self.spent_nullifiers,
+            &self.pool,
+            &validate_payment,
             &self.cache,
             &self.seed_epoch,
         )
         .map_err(|e| format!("{e:?}"))?;
+        // validate_block produced a fully-checked UTXO projection; the
+        // canonical apply below recomputes the same state — apply_unchecked
+        // is the ONE replay path for utxo, notes, nullifiers AND the pool
+        let _ = next_utxo;
         for tx in &block.txs {
             let txid_hex = hex::encode(tx.txid());
             self.mempool.remove(&txid_hex);
         }
-        self.utxo = next_utxo;
-        self.apply_note_updates(&block);   // ← was missing: tree + nullifiers
+        self.apply_unchecked(&block);
         self.persist(&block);
-        self.blocks.push(block.clone());
-        Ok(block.block_id_hex())
+        Ok(self.blocks.last().expect("tip").block_id_hex())
     }
 
+    /// Fork choice (M1): a block whose parent is a known block may extend
+    /// a fork. If the resulting chain carries strictly more cumulative PoW
+    /// work than our tip's chain, REINDEX: rebuild NodeState from genesis
+    /// onto the fork point by replaying the kept blocks, then accept the
+    /// candidate through the normal validated path. Pool state (tree, root
+    /// window, nullifiers, budget) is rebuilt by the SAME replay — there
+    /// is no separate pool persistence, so orphaned blocks leave nothing
+    /// behind (nullifiers become spendable again, budget/tree/roots roll
+    /// back with the canonical prefix).
+    fn consider_reorg(&mut self, block: Block) -> Result<String, String> {
+        if self.blocks.is_empty() {
+            return Err("no chain".into());
+        }
+        // Resolve the candidate CHAIN: a fork can be delivered out of order
+        // (child first), so walk back through the orphan stash until the
+        // parent is part of the canonical chain. Unknown ancestors park the
+        // whole candidate chain in the stash for a later delivery.
+        let mut chain = vec![block];
+        let mut parent = chain[0].header.prev_hash.clone();
+        loop {
+            if self.blocks.iter().any(|b| b.block_id_hex() == parent) {
+                break;
+            }
+            match self.orphans.get(&parent) {
+                Some(o) => {
+                    let next_parent = o.header.prev_hash.clone();
+                    let orphan = o.clone();
+                    chain.insert(0, orphan);
+                    parent = next_parent;
+                }
+                None => {
+                    self.store_orphans(&chain);
+                    return Err("unknown parent block".into());
+                }
+            }
+        }
+        let fork_point = self.blocks.iter()
+            .position(|b| b.block_id_hex() == parent)
+            .expect("parent known above") + 1;
+        if chain.len() == 1 && fork_point == self.blocks.len() {
+            return self.accept_block(chain.pop().expect("one block"));
+        }
+        let my_work = Self::cumulative_work(&self.blocks);
+        let mut their_work = Self::cumulative_work(&self.blocks[..fork_point]);
+        for b in &chain {
+            their_work = their_work.saturating_add(Self::block_work(b));
+        }
+        if their_work <= my_work {
+            // losing fork — keep it around: a descendant can still make it win
+            self.store_orphans(&chain);
+            return Err("insufficient work for reorg".into());
+        }
+        println!(
+            "reorg: rewinding to height {}, applying {} fork blocks",
+            fork_point.saturating_sub(1),
+            chain.len()
+        );
+        let saved = self.blocks.clone();
+        let prefix = self.blocks[..fork_point].to_vec();
+        self.rebuild_state(&prefix);
+        let mut last = String::new();
+        for b in &chain {
+            match self.accept_block(b.clone()) {
+                Ok(id) => last = id,
+                Err(e) => {
+                    self.rebuild_state(&saved); // restore the old canon
+                    self.store_orphans(&chain);
+                    return Err(format!("reorg candidate rejected: {e}"));
+                }
+            }
+        }
+        for b in &chain {
+            self.orphans.remove(&b.block_id_hex()); // adopted
+        }
+        self.rewrite_chain_file()?; // disk follows the new canon
+        Ok(last)
+    }
+
+    /// Park fork candidates by block id so an out-of-order or heavier-later
+    /// delivery can resolve them (bounded — orphans are a gossip DoS vector).
+    fn store_orphans(&mut self, chain: &[Block]) {
+        if self.orphans.len() > 64 {
+            self.orphans.clear();
+        }
+        for b in chain {
+            self.orphans.insert(b.block_id_hex(), b.clone());
+        }
+    }
+
+    /// Reset all replayed state and re-apply `chain` from genesis through
+    /// the single apply_unchecked path (the same one the startup load uses).
+    fn rebuild_state(&mut self, chain: &[Block]) {
+        self.blocks = Vec::new();
+        self.utxo = UtxoSet::new();
+        self.note_tree = vice_core::notes::NoteMerkleTree::new();
+        self.spent_nullifiers = std::collections::HashSet::new();
+        self.pool = vice_core::pool::PoolState::new(&chain[0].block_id());
+        for block in chain {
+            self.apply_unchecked(block);
+        }
+    }
+
+    /// Rewrite chain.jsonl to the in-memory canon after a reorg.
+    fn rewrite_chain_file(&self) -> Result<(), String> {
+        use std::io::Write as IoWrite;
+        let mut f = std::fs::File::create(self.chain_path())
+            .map_err(|e| format!("chain rewrite: {e}"))?;
+        for block in &self.blocks {
+            writeln!(f, "{}", serde_json::to_string(block).expect("serialize"))
+                .map_err(|e| format!("chain rewrite: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Per-block PoW weight, dependency-free and deterministic: work ∝
+    /// 2^(leading zero bits of the target). Under a flat testnet target
+    /// every block weighs 1, so cumulative work == block count (the
+    /// longest chain wins, as intended on a single-difficulty testnet);
+    /// retargets weight harder blocks more — monotone in real PoW work.
+    fn block_work(block: &Block) -> u128 {
+        let t = hex::decode(&block.header.target).unwrap_or_default();
+        let mut leading = 0u32;
+        for &byte in &t {
+            if byte == 0 {
+                leading += 8;
+            } else {
+                leading += byte.leading_zeros();
+                break;
+            }
+        }
+        if leading >= 128 { u128::MAX >> 1 } else { 1u128 << leading }
+    }
+
+    fn cumulative_work(chain: &[Block]) -> u128 {
+        chain
+            .iter()
+            .map(Self::block_work)
+            .fold(0u128, |acc, w| acc.saturating_add(w))
+    }
 
     // ---- test/API helpers ---------------------------------------------------
     pub fn height(&self) -> u64 {
@@ -579,6 +884,23 @@ impl NodeState {
             .filter(|(c, _)| c == commit)
             .map(|(_, a)| a)
             .sum()
+    }
+
+    // ---- Tier-3 pool status (tests / embedded tooling; mirrors the
+    // ---- GET /api/pool/info payload, which wallets poll) --------------------
+    pub fn pool_total(&self) -> i128 { self.pool.total }
+    pub fn pool_root_hex(&self) -> String { hex::encode(self.pool.root()) }
+    pub fn pool_scope_hex(&self) -> String { hex::encode(self.pool.scope()) }
+    pub fn pool_leaves(&self) -> usize { self.pool.tree.len() }
+    pub fn pool_root_count(&self) -> usize { self.pool.roots.len() }
+    pub fn pool_nullifier_spent(&self, nf_hex: &str) -> bool {
+        self.pool.spent_nullifiers.contains(nf_hex)
+    }
+
+    /// Drive the RPC router directly (the exact code path the HTTP loop
+    /// uses) — for tests and embedded tooling.
+    pub fn rpc(&mut self, method: &str, url: &str, body: &str) -> (u16, String) {
+        route(method, url, body, self)
     }
 
     /// Median of the last 11 block timestamps (inclusive of tip) —
@@ -673,16 +995,23 @@ impl NodeState {
                 if let Ok(block) =
                     serde_json::from_value::<Block>(msg["block"].clone())
                 {
-                    let height = self.blocks.len() as u64;
-                    if block.header.height == height {
-                        if let Ok(id) = self.accept_block(block) {
-                            println!("p2p: accepted block {id}");
-                            let b = self.blocks.last().unwrap().clone();
-                            let m = serde_json::json!({
-                                "type": "block", "block": b
-                            });
-                            self.broadcast(&m);
-                        }
+                    // tip extension goes straight in; anything else (fork
+                    // head, orphan, even a same-height sibling) goes
+                    // through the fork-choice path
+                    let accepted = if block.header.height == self.blocks.len() as u64
+                        && block.header.prev_hash == self.tip_hash()
+                    {
+                        self.accept_block(block).ok()
+                    } else {
+                        self.consider_reorg(block).ok()
+                    };
+                    if let Some(id) = accepted {
+                        println!("p2p: accepted block {id}");
+                        let b = self.blocks.last().unwrap().clone();
+                        let m = serde_json::json!({
+                            "type": "block", "block": b
+                        });
+                        self.broadcast(&m);
                     }
                 }
                 None
@@ -705,16 +1034,16 @@ impl NodeState {
                     serde_json::from_value::<Vec<Block>>(msg["blocks"].clone())
                 {
                     for block in blocks {
-                        let height = self.blocks.len() as u64;
-                        if block.header.height == height {
-                            if let Err(e) = self.accept_block(block) {
-                                eprintln!("p2p: chain block rejected: {e}");
-                            }
+                        let extends_tip =
+                            block.header.height == self.blocks.len() as u64
+                                && block.header.prev_hash == self.tip_hash();
+                        let res = if extends_tip {
+                            self.accept_block(block)
                         } else {
-                            eprintln!(
-                                "p2p: chain skip (height {} != {})",
-                                block.header.height, height
-                            );
+                            self.consider_reorg(block)
+                        };
+                        if let Err(e) = res {
+                            eprintln!("p2p: chain block rejected: {e}");
                         }
                     }
                 }
@@ -811,6 +1140,59 @@ impl NodeState {
     }
 }
 
+/// Replay one block's pool operations against a detached PoolState (the
+/// stateless /api/pool/stream replay). Mirrors NodeState::apply_pool_updates
+/// including the utxo bookkeeping the deposit conservation needs.
+fn replay_pool_block(pool: &mut vice_core::pool::PoolState,
+                     utxo: &mut vice_core::tx::UtxoSet, block: &Block) {
+    for tx in &block.txs {
+        let txid_hex = hex::encode(tx.txid());
+        for (idx, out) in tx.outputs.iter().enumerate() {
+            if out.note_commit.is_some() || out.pool_out.is_some() {
+                continue;
+            }
+            utxo.insert((txid_hex.clone(), idx as u32),
+                        (out.commit.clone(), out.amount));
+        }
+    }
+    let mut touched = false;
+    for tx in block.txs.iter().skip(1) {
+        let tin: u64 = tx
+            .inputs
+            .iter()
+            .filter_map(|i| {
+                if i.note_spend.is_some() || i.proof_spend.is_some() {
+                    None
+                } else {
+                    utxo.get(&(i.prev_txid.clone(), i.out_index))
+                        .map(|(_, amount)| *amount)
+                }
+            })
+            .sum();
+        if let Some(plan) = vice_core::pool::check_pool_tx(
+            tx, pool, &std::collections::HashSet::new(), tin
+        )
+        .ok()
+        .flatten()
+        {
+            if pool.apply(&plan).is_ok() {
+                touched = true;
+            }
+        }
+    }
+    for tx in &block.txs {
+        for input in &tx.inputs {
+            if input.note_spend.is_some() || input.proof_spend.is_some() {
+                continue;
+            }
+            if !tx.is_coinbase() {
+                utxo.remove(&(input.prev_txid.clone(), input.out_index));
+            }
+        }
+    }
+    pool.after_block(touched);
+}
+
 pub fn rpc_loop(state: Arc<Mutex<NodeState>>, port: u16) {
     let Ok(server) = tiny_http::Server::http(("127.0.0.1", port)) else {
         eprintln!("rpc: cannot bind port {port}");
@@ -885,17 +1267,27 @@ fn route(method: &str, url: &str, body: &str, st: &mut NodeState)
             Err(e) => (400, serde_json::json!({"error": e.to_string()}).to_string()),
         },
         ("POST", "/api/block") => match serde_json::from_str::<Block>(body) {
-            Ok(block) => match st.accept_block(block) {
-                Ok(id) => {
-                    let m = serde_json::json!({
-                        "type": "block",
-                        "block": st.blocks.last().unwrap().clone(),
-                    });
-                    st.broadcast(&m);
-                    (200, serde_json::json!({"accepted": id}).to_string())
+            Ok(block) => {
+                let extends_tip =
+                    block.header.height == st.blocks.len() as u64
+                        && block.header.prev_hash == st.tip_hash();
+                let accept = if extends_tip {
+                    st.accept_block(block)
+                } else {
+                    st.consider_reorg(block)
+                };
+                match accept {
+                    Ok(id) => {
+                        let m = serde_json::json!({
+                            "type": "block",
+                            "block": st.blocks.last().unwrap().clone(),
+                        });
+                        st.broadcast(&m);
+                        (200, serde_json::json!({"accepted": id}).to_string())
+                    }
+                    Err(e) => (400, serde_json::json!({"error": e}).to_string()),
                 }
-                Err(e) => (400, serde_json::json!({"error": e}).to_string()),
-            },
+            }
             Err(e) => (400, serde_json::json!({"error": e.to_string()}).to_string()),
         },
         ("GET", "/api/minejob") => {
@@ -988,6 +1380,12 @@ fn route(method: &str, url: &str, body: &str, st: &mut NodeState)
                             vk: Vec::new(),
                             sig: Vec::new(),
                             note_spend,
+                            proof_spend: i.get("proof_spend").and_then(|p| {
+                                Some(vice_core::tx::ProofSpend {
+                                    payment: p["payment"].as_str()?.to_string(),
+                                    receipt: p["receipt"].as_str()?.to_string(),
+                                })
+                            }),
                         }
                     };
                     let mk_out = |o: &serde_json::Value| vice_core::tx::TxOut {
@@ -997,6 +1395,13 @@ fn route(method: &str, url: &str, body: &str, st: &mut NodeState)
                         note_commit: o.get("note_commit").and_then(|v| {
                             v.as_str().map(str::to_string)
                         }),
+                        pool_out: o.get("pool_out").and_then(|p| {
+                            Some(vice_core::tx::PoolOut {
+                                commit: p["commit"].as_str()?.to_string(),
+                                envhash: p["envhash"].as_str()?.to_string(),
+                                envelope: p["envelope"].as_str()?.to_string(),
+                            })
+                        }),
                     };
                     let tx = vice_core::tx::Transaction {
                         version: 1,
@@ -1005,6 +1410,9 @@ fn route(method: &str, url: &str, body: &str, st: &mut NodeState)
                         outputs: v["outputs"].as_array().cloned()
                             .unwrap_or_default().iter().map(mk_out).collect(),
                         offer: None,
+                        pool_payment: v.get("pool_payment").and_then(|p| {
+                            p.as_str().map(str::to_string)
+                        }),
                     };
                     if tx.outputs.is_empty() {
                         return (400, "{\"error\":\"empty outputs\"}".into());
@@ -1049,6 +1457,97 @@ fn route(method: &str, url: &str, body: &str, st: &mut NodeState)
             })
             .to_string(),
         ),
+        // Tier-3 pool status: the anchor wallets must pin (the node never
+        // offers tree paths — wallets build their own; and there is
+        // deliberately NO single-commit lookup endpoint, privacy rule).
+        ("GET", "/api/pool/info") => {
+            (200, serde_json::json!({
+                "root": hex::encode(st.pool.root()),
+                "scope": hex::encode(st.pool.scope()),
+                "total": st.pool.total,
+                "leaves": st.pool.tree.len(),
+                "height": st.blocks.len() as u64 - 1,
+                "roots": st.pool.roots.len(),
+            })
+                .to_string())
+        }
+        // Per-block pool feed: {height, block_hash, created (note records),
+        // spent (nullifiers), deposit_totals, pool_root after the block}.
+        // Privacy rule: there is deliberately NO single-commit lookup route.
+        ("GET", "/api/pool/stream") => {
+            let after = q("after")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(-1)
+                .clamp(-1, i64::MAX);
+            let limit = q("limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(10)
+                .clamp(1, 20);
+            let start = (after + 1).max(0) as usize;
+            let end = (start + limit).min(st.blocks.len());
+            // stateless replay of the pool (the node state itself is not
+            // touched; the utxo mirror exists only for deposit conservation)
+            let mut replay =
+                vice_core::pool::PoolState::new(&st.blocks[0].block_id());
+            let mut replay_utxo = vice_core::tx::UtxoSet::new();
+            for b in st.blocks[..start].iter() {
+                replay_pool_block(&mut replay, &mut replay_utxo, b);
+            }
+            let mut records = Vec::new();
+            for b in st.blocks[start..end].iter() {
+                let touched = b.touches_pool();
+                replay_pool_block(&mut replay, &mut replay_utxo, b);
+                if !touched {
+                    continue; // blocks without pool activity are not streamed
+                }
+                let mut created = Vec::new();
+                let mut spent = Vec::new();
+                let mut deposit_totals = Vec::new();
+                for tx in b.txs.iter().skip(1) {
+                    for out in &tx.outputs {
+                        if let Some(po) = &out.pool_out {
+                            created.push(serde_json::json!({
+                                "commit": po.commit,
+                                "envhash": po.envhash,
+                                "envelope_b64": po.envelope,
+                            }));
+                        }
+                    }
+                    if let Some(ps) =
+                        tx.inputs.iter().find_map(|i| i.proof_spend.as_ref())
+                    {
+                        if let Ok(raw) = hex::decode(&ps.payment) {
+                            if raw.len() == 284 {
+                                spent.push(hex::encode(&raw[68..100]));
+                            }
+                        }
+                    }
+                    if let Some(pp) = &tx.pool_payment {
+                        if let Ok(raw) = hex::decode(pp) {
+                            if raw.len() == 284 {
+                                deposit_totals.push(u64::from_le_bytes(
+                                    raw[268..276].try_into().expect("slice")));
+                            }
+                        }
+                    }
+                }
+                records.push(serde_json::json!({
+                    "height": b.header.height,
+                    "block_hash": b.block_id_hex(),
+                    "created": created,
+                    "spent": spent,
+                    "deposit_totals": deposit_totals,
+                    "pool_root": hex::encode(replay.root()),
+                }));
+            }
+            let next = end.saturating_sub(1); // last height considered
+            (200, serde_json::json!({
+                "blocks": records,
+                "next": next,
+                "more": end < st.blocks.len(),
+            })
+                .to_string())
+        }
         ("GET", p) if p.starts_with("/api/block/") => {
             let h: u64 = p.trim_start_matches("/api/block/").parse().unwrap_or(0);
             if let Some(block) = st.blocks.get(h as usize) {

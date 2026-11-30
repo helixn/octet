@@ -8,14 +8,19 @@ pub mod addr;
 pub mod notes;
 pub mod offers;
 pub mod params;
+pub mod pool;
 pub mod pow;
+pub mod proof;
 pub mod tx;
 
 pub use addr::{keygen, vc_address};
 pub use notes::{NoteMerkleTree, NoteOpening, nullifier as note_nullifier,
                 note_commit as note_commit_pub, verify_merkle_path};
 pub use params::{Params, MAINNET, TESTNET};
+pub use pool::{PoolPlan, PoolState, PoolTree, pool_scope,
+               validate_parcel, PARCEL_LEN};
 pub use pow::{block_seed, epoch_seed, gen_cache, solve, verify, Profile,
               FULL_SCALE, TEST_PROFILE};
+pub use proof::verify_pool_payment;
 pub use tx::{coinbase_prev_txid, parse_coinbase_height, validate_block,
              Block, BlockHeader, Transaction, TxIn, TxOut, UtxoSet};

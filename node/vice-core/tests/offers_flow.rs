@@ -64,6 +64,7 @@ fn build_completion_ext(pay_ask: bool)
                 vk: maker_vk.clone(),
                 sig: Vec::new(),
                 note_spend: None,
+                proof_spend: None,
             },
             vice_core::tx::TxIn {
                 prev_txid: hex::encode(part.maker_inputs[1].nullifier),
@@ -71,6 +72,7 @@ fn build_completion_ext(pay_ask: bool)
                 vk: maker_vk.clone(),
                 sig: Vec::new(),
                 note_spend: None,
+                proof_spend: None,
             },
             // taker side (transparent spend, per-input sig)
             vice_core::tx::TxIn {
@@ -79,6 +81,7 @@ fn build_completion_ext(pay_ask: bool)
                 vk: Vec::new(),
                 sig: Vec::new(),
                 note_spend: None,
+                proof_spend: None,
             },
         ],
         outputs: {
@@ -86,16 +89,19 @@ fn build_completion_ext(pay_ask: bool)
                 commit: hex::encode(part.maker_outputs[0].commit),
                 amount: 10,
                 note_commit: None,
+                pool_out: None,
             }];
             if pay_ask {
                 o.push(vice_core::tx::TxOut {
                     commit: hex::encode(taker_commit),
                     amount: 40, // == ask.amount — rule 5
-                    note_commit: None,
-                });
+            note_commit: None,
+            pool_out: None,
+        });
             }
             o
         },
+        pool_payment: None,
         offer: Some(OfferAttachment {
             maker_part: part_bytes.clone(),
             maker_sig: maker_sig.clone(),

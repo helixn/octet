@@ -24,12 +24,15 @@ fn window_block(height: u64, tip_target: [u8; 32], window_start_ts: u64,
             vk: Vec::new(),
             sig: Vec::new(),
             note_spend: None,
+            proof_spend: None,
         }],
         outputs: vec![TxOut {
             commit: hex::encode([0u8; 32]),
             amount: vice_core::params::subsidy_at(&TESTNET, height),
             note_commit: None,
+            pool_out: None,
         }],
+        pool_payment: None,
         offer: None,
     };
     let seed_block = block_seed(tip_solution, height);
@@ -90,9 +93,14 @@ fn window_boundary_template_matches_validator() {
         note_root: [0u8; 32],
     };
     let utxo = vice_core::tx::UtxoSet::new();
+    let no_proofs = |_p: &str, _r: &str| -> Result<[u8; 284], String> {
+        Err("no proofs expected in this test".into())
+    };
     let res = validate_block(&block, &TESTNET, &tip, &utxo,
                              &vice_core::notes::NoteMerkleTree::new(),
                              &std::collections::HashSet::new(),
+                             &vice_core::pool::PoolState::new(&[0u8; 32]),
+                             &no_proofs,
                              &cache, &seed_epoch);
     assert!(res.is_ok(), "window-boundary block must validate: {res:?}");
 }
@@ -116,10 +124,15 @@ fn window_boundary_rejects_wrong_target() {
         window_start_ts: 90,
         note_root: [0u8; 32],
     };
+    let no_proofs = |_p: &str, _r: &str| -> Result<[u8; 284], String> {
+        Err("no proofs expected in this test".into())
+    };
     let res = validate_block(&block, &TESTNET,
                              &tip, &vice_core::tx::UtxoSet::new(),
                              &vice_core::notes::NoteMerkleTree::new(),
                              &std::collections::HashSet::new(),
+                             &vice_core::pool::PoolState::new(&[0u8; 32]),
+                             &no_proofs,
                              &cache, &seed_epoch);
     // the header-only continuity check fires BEFORE the expensive solve
     assert!(matches!(res, Err(vice_core::tx::ValidationError::TargetMismatch { .. })),

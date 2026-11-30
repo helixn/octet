@@ -13,6 +13,11 @@ tiny_http = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
+[features]
+# forwards the risc0 succinct-receipt verifier (see vice-core; off on
+# Windows — risc0-zkvm 3.1.0 needs std::os::unix)
+zk = ["vice-core/zk"]
+
 [lib]
 name = "vice_node"
 path = "src/lib.rs"

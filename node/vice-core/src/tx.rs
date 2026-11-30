@@ -2,6 +2,9 @@
 //! Tier 0 transparent model: outputs locked to `commit = BLAKE2b-256(vk)`.
 //! Note pool (Tier 2) structures are reserved by the genesis design —
 //! see docs/crypto.md §3; nothing ECC ever enters consensus.
+//! Tier-3 shielded pool (SPEC-v2): proof-bound spends (`proof_spend`),
+//! pool outputs carrying the VCP1 envelopes (`pool_out`) and the deposit
+//! journal (`pool_payment`) — all bound into the txid.
 use crate::addr::{blake2b_256, commit_of_vk, vk_from_bytes, verify as dsa_verify};
 use crate::params::{subsidy_at, Params};
 use serde::{Deserialize, Serialize};
@@ -30,9 +33,30 @@ pub struct NoteSpend {
     pub path: Vec<[u8; 32]>,
 }
 
+/// Tier-3 proof-bound spend: the 284-byte v2 payment journal (hex) and the
+/// succinct risc0 receipt over it (canonical base64, zkvm codec). The
+/// journal's keyed nullifier rides in `TxIn.prev_txid` (pool analog of the
+/// Tier-2 note rule); ownership is proven by the ZK statement, not a
+/// per-input signature.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProofSpend {
+    pub payment: String, // hex, 284 B journal
+    pub receipt: String, // base64, succinct receipt (zkvm bincode codec)
+}
+
+/// Tier-3 pool output: the note commitment, the envelope hash and the
+/// ciphertext that backs it. The two ciphertexts live in block data; the
+/// journal binds `envhash` = digest(b"envelope", envelope bytes).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PoolOut {
+    pub commit: String,   // hex 32 B — note commitment (journal out slot)
+    pub envhash: String,  // hex 32 B — envelope digest (journal slot)
+    pub envelope: String, // base64 of the 1156-byte VCP1 envelope
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TxIn {
-    pub prev_txid: String, // hex; COINBASE_INPUT for coinbase
+    pub prev_txid: String, // hex; COINBASE_INPUT for coinbase; nullifier for spends
     pub out_index: u32,
     /// ML-DSA-65 verification key of the spender (revealed at spend — crypto.md §2)
     pub vk: Vec<u8>,
@@ -42,6 +66,10 @@ pub struct TxIn {
     /// hex nullifier for pool checks; out_index is unused for notes.
     #[serde(default)]
     pub note_spend: Option<NoteSpend>,
+    /// Proof-bound pool spend (Tier 3): journal + receipt. prev_txid holds
+    /// the journal's keyed nullifier. Absent ⇒ transparent spend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_spend: Option<ProofSpend>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -54,6 +82,10 @@ pub struct TxOut {
     /// the commit hash. The opening reveals it at spend.
     #[serde(default)]
     pub note_commit: Option<String>,
+    /// Tier-3 pool output (SPEC-v2): the amount field is 0 — the value is
+    /// hidden inside the commitment, conserved inside the verified journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_out: Option<PoolOut>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -65,15 +97,36 @@ pub struct Transaction {
     /// txid so the taker's signature binds the maker shoulder too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offer: Option<crate::offers::OfferAttachment>,
+    /// Deposit journal (hex, 284 B, kind=2): a deposit has no receipt —
+    /// the predicate checks the two note openings against this statement,
+    /// the node checks transparent conservation (SPEC-v2 economics).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_payment: Option<String>,
 }
 
 impl Transaction {
     /// Canonical unsigned payload — what the signature commits to.
+    /// Historical compatibility: inputs WITHOUT a proof spend keep their
+    /// exact pre-Tier-3 3-tuple, and a tx WITHOUT a pool payment keeps the
+    /// exact pre-Tier-3 4-tuple, so every pre-Tier-3 txid is unchanged.
+    /// Tier-3 fields ride inside the same tuples when present, so the txid
+    /// binds them exactly like `note_spend` does.
     fn unsigned_payload(&self) -> Vec<u8> {
-        let shadow: Vec<_> = self
+        use serde_json::{json, Value};
+        let shadow: Vec<Value> = self
             .inputs
             .iter()
-            .map(|i| (i.prev_txid.clone(), i.out_index, &i.note_spend))
+            .map(|i| {
+                let mut row = vec![
+                    json!(i.prev_txid),
+                    json!(i.out_index),
+                    json!(&i.note_spend),
+                ];
+                if let Some(ps) = &i.proof_spend {
+                    row.push(json!(ps));
+                }
+                Value::Array(row)
+            })
             .collect();
         // offer field included in the txid (offers §4.2 rule 3): the taker
         // signature binds the embedded maker shoulder as well
@@ -81,8 +134,13 @@ impl Transaction {
             Some(o) => (1u8, Some(&o.maker_part)),
             None => (0u8, None),
         };
-        serde_json::to_vec(&(&self.version, &shadow, &self.outputs,
-                             &offer_part)).expect("serialize")
+        match &self.pool_payment {
+            Some(pp) => serde_json::to_vec(&(
+                &self.version, &shadow, &self.outputs, &offer_part, pp,
+            )).expect("serialize"),
+            None => serde_json::to_vec(&(&self.version, &shadow, &self.outputs,
+                                         &offer_part)).expect("serialize"),
+        }
     }
 
     pub fn txid(&self) -> [u8; 32] {
@@ -102,7 +160,12 @@ impl Transaction {
         let txid = self.txid();
         for input in &mut self.inputs {
             input.vk = vk_bytes.to_vec();
-            input.sig = crate::addr::sign(sk, &txid);
+            let msg = if input.proof_spend.is_some() {
+                pool_owner_message(&txid)
+            } else {
+                txid
+            };
+            input.sig = crate::addr::sign(sk, &msg);
         }
     }
 
@@ -119,6 +182,31 @@ impl Transaction {
             }
         }
     }
+}
+
+/// ⚠ M1 placeholder for the owner binding of a proof-bound pool spend.
+/// The circuit itself binds the payment-intent (nullifier key) inside the
+/// proof; until the guest publishes the owner commitment as a public
+/// input (M0-b), the chain binds the spend to an owner key with an ML-DSA
+/// signature over this DOMAIN-SEPARATED message — the pool analog of the
+/// Tier-2 note-spend ownership rule, but scoped so a plain transfer
+/// signature can never be replayed onto a pool spend.
+pub fn pool_owner_message(txid: &[u8; 32]) -> [u8; 32] {
+    let mut msg = Vec::with_capacity(44);
+    msg.extend_from_slice(b"pool-owner");
+    msg.extend_from_slice(txid);
+    blake2b_256(&msg)
+}
+
+pub fn verify_proof_spend_signature(tx: &Transaction, input: &TxIn) -> bool {
+    let Some(ps) = &input.proof_spend else {
+        return false;
+    };
+    let _ = ps;
+    let Some(vk) = vk_from_bytes(&input.vk) else {
+        return false;
+    };
+    dsa_verify(&vk, &pool_owner_message(&tx.txid()), &input.sig)
 }
 
 pub fn merkle_root(txids: &[[u8; 32]]) -> [u8; 32] {
@@ -186,6 +274,16 @@ impl Block {
     pub fn block_id_hex(&self) -> String {
         hex::encode(self.block_id())
     }
+
+    /// Does this block carry any tier-3 pool operation? (drives the pool
+    /// root-window push and the /api/pool/stream records.)
+    pub fn touches_pool(&self) -> bool {
+        self.txs.iter().skip(1).any(|tx| {
+            tx.pool_payment.is_some()
+                || tx.inputs.iter().any(|i| i.proof_spend.is_some())
+                || tx.outputs.iter().any(|o| o.pool_out.is_some())
+        })
+    }
 }
 
 /// UTXO set: (txid, out_index) -> (commit_hex, amount).
@@ -214,6 +312,9 @@ pub enum ValidationError {
     Overspend { in_total: u64, out_total: u64 },
     EmptyOutputs,
     BlockTooLarge,
+    Pool(String),
+    PoolBudget { total: i128 },
+    PoolTxLimit { count: usize },
 }
 
 /// Validate a block against the current tip (p.chain is the tip header hash).
@@ -242,6 +343,7 @@ pub struct TipContext<'a> {
 }
 
 #[allow(clippy::too_many_arguments)] // TipContext absorbed 5; tree+pool remain
+#[allow(clippy::type_complexity)] // the receipt-verification hook signature
 pub fn validate_block(
     block: &Block,
     params: &Params,
@@ -249,6 +351,10 @@ pub fn validate_block(
     utxo: &UtxoSet,
     note_tree: &crate::notes::NoteMerkleTree,
     nullifier_pool: &std::collections::HashSet<String>,
+    pool: &crate::pool::PoolState,
+    // verification hook: (payment_hex, receipt_b64) -> Ok(journal bytes);
+    // production: crate::proof::verify_pool_payment (risc0 verify)
+    verify_payment: &(dyn Fn(&str, &str) -> Result<[u8; 284], String> + Sync),
     cache: &[Vec<u8>],
     seed_epoch: &[u8],
 ) -> Result<UtxoSet, ValidationError> {
@@ -351,6 +457,10 @@ pub fn validate_block(
     let mut tree = note_tree.clone();
 
     let mut spent: std::collections::HashSet<String> = nullifier_pool.clone();
+    // Tier 3: pool state clone — budget/nullifiers thread through the
+    // block's txs exactly like the note tree clone above
+    let mut pool = pool.clone();
+    let mut pool_txs = 0usize;
     // PoW: light-path recompute from cache (the oracle-consistent check)
     let pow_header = block.pow_header();
     let nonce = block.header.nonce;
@@ -371,7 +481,25 @@ pub fn validate_block(
         }
         let txid = tx.txid();
         let mut in_total = 0u64;
+        let mut pool_spend = false;
         for (in_idx, input) in tx.inputs.iter().enumerate() {
+            // Tier 3 proof-bound pool spend: ownership is the ZK statement
+            if let Some(ps) = &input.proof_spend {
+                if input.note_spend.is_some() {
+                    return Err(ValidationError::Pool("proof spend cannot \
+                                                      combine a note spend".into()));
+                }
+                if !verify_proof_spend_signature(tx, input) {
+                    return Err(ValidationError::Pool("bad proof-spend owner \
+                                                      signature".into()));
+                }
+                // full verification: hex/base64/bincode layers + succinct
+                // receipt under the pinned image id, journal-bound
+                verify_payment(&ps.payment, &ps.receipt)
+                    .map_err(ValidationError::Pool)?;
+                pool_spend = true;
+                continue; // no transparent value; economics = the journal
+            }
             // Tier 2 note spend: opening + merkle membership + nullifier
             if let Some(ns) = &input.note_spend {
                 let commit = ns.opening.commit();
@@ -426,11 +554,38 @@ pub fn validate_block(
             in_total += amount;
             next.remove(&key);
         }
+        // Tier 3: strict journal/tx-shape rules + pool state transition
+        // (shared with the node mempool path — see pool::check_pool_tx).
+        // For a deposit `in_total` is exactly the transparent input total
+        // (note/proof inputs are rejected by the pool check itself).
+        let plan = crate::pool::check_pool_tx(tx, &pool, &std::collections::HashSet::new(), in_total)
+            .map_err(ValidationError::Pool)?;
+        let is_pool_tx = plan.is_some();
+        if let Some(plan) = plan {
+            pool_txs += 1;
+            if pool_txs > crate::pool::MAX_POOL_TXS_PER_BLOCK {
+                return Err(ValidationError::PoolTxLimit { count: pool_txs });
+            }
+            pool.apply(&plan).map_err(|e| match e {
+                crate::pool::PoolError::Budget { total } => {
+                    ValidationError::PoolBudget { total }
+                }
+                other => ValidationError::Pool(format!("{other:?}")),
+            })?;
+        }
+        // the generic conservation rule: a proof-bound pool tx conserves
+        // value inside the verified journal, not across the transparent
+        // side (an exit legitimately pays out (exit_dest, exit_amount)
+        // from pool value); a deposit closes by the exact SPEC-v2 equation
+        // enforced by check_pool_tx above
         let out_total: u64 = tx.outputs.iter().map(|o| o.amount).sum();
-        if out_total > in_total {
+        if !pool_spend && !is_pool_tx && out_total > in_total {
             return Err(ValidationError::Overspend { in_total, out_total });
         }
         for (out_idx, out) in tx.outputs.iter().enumerate() {
+            if out.pool_out.is_some() {
+                continue; // pool value lives in the pool, not the utxo set
+            }
             if let Some(nc) = &out.note_commit {
                 let Ok(commit32) = hex::decode(nc) else {
                     return Err(ValidationError::NoteSpendInvalid {
@@ -450,6 +605,9 @@ pub fn validate_block(
                         (out.commit.clone(), out.amount));
         }
     }
+    // the node mirrors pool state through the same replay as note updates
+    // (apply_pool_updates) — the cloned state here only sequences the
+    // block's pool txs (nullifiers, budgets, roots) for validation
     Ok(next)
 }
 
@@ -459,5 +617,48 @@ pub fn insert_outputs(utxo: &mut UtxoSet, txid_hex: &str, tx: &Transaction) {
     for (idx, out) in tx.outputs.iter().enumerate() {
         utxo.insert((txid_hex.to_string(), idx as u32),
                     (out.commit.clone(), out.amount));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The historical wire form of a plain transparent tx (pre-Tier-3):
+    /// new fields must be skipped and the payload shape unchanged, so the
+    /// old txid survives byte-identical re-serialization.
+    #[test]
+    fn old_tx_json_and_txid_unchanged() {
+        // captured pre-change wire JSON (chain files): note_spend/note_commit
+        // are always present; `offer` was skip_serializing_if="none", so it
+        // never appeared when absent — the new optional fields must not
+        // appear either.
+        const OLD_JSON: &str = r#"{"version":1,"inputs":[{"prev_txid":"aa55","out_index":0,"vk":[1,2,3],"sig":[4,5,6],"note_spend":null}],"outputs":[{"commit":"bb66","amount":42,"note_commit":null}]}"#;
+        let tx: Transaction = serde_json::from_str(OLD_JSON).expect("old json parses");
+        // re-serialization is byte-identical (pool fields skip if none)
+        assert_eq!(serde_json::to_string(&tx).unwrap(), OLD_JSON,
+                   "new fields changed the historical JSON bytes");
+        // the txid equals the value pre-Tier-3 code produces (golden:
+        // blake2b-256 of the captured pre-change payload tuple, verified
+        // independently against tests/pool_compat.rs old_unsigned_payload)
+        assert_eq!(
+            tx.txid_hex(),
+            "17c9a20e1d8f05e23c0ec1e7baea154d0c2a4edca799a3f2ee105e00631d5a94",
+            "txid drifted from the historical payload shape"
+        );
+        // a proof spend and a deposit journal bind into the txid
+        let mut tx2 = tx.clone();
+        tx2.inputs[0].proof_spend = Some(ProofSpend {
+            payment: "00".repeat(284),
+            receipt: "AAA=".into(),
+        });
+        assert_ne!(tx2.txid(), tx.txid(), "proof_spend must bind into the txid");
+        let mut tx3 = tx.clone();
+        tx3.pool_payment = Some("02000000".repeat(71));
+        assert_ne!(tx3.txid(), tx.txid(), "pool_payment must bind into the txid");
+        let tx4: Transaction = serde_json::from_str(
+            &serde_json::to_string(&tx2).unwrap(),
+        ).expect("pool tx roundtrips");
+        assert_eq!(tx4.txid(), tx2.txid());
     }
 }

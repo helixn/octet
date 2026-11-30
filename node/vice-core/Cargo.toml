@@ -12,3 +12,15 @@ ml-dsa = "0.1"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Tier-3 shielded pool: the payment predicate + digest scheme (specs/shielded_pool)
+vc-payment-relation = { path = "../../specs/shielded_pool/relation" }
+# succinct-receipt verification for proof-bound pool spends; the codec and
+# version must match specs/shielded_pool/zkvm (source of truth for the wire).
+# Optional behind `zk`: risc0-zkvm 3.1.0 does not compile on Windows targets
+# (src/host/client/prove/default.rs imports std::os::unix unconditionally —
+# E0432/E0433). M0-b enables `zk` on the Linux build and pins the image id.
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["client"], optional = true }
+bincode = { version = "1.3.3", optional = true }
+
+[features]
+zk = ["dep:bincode", "dep:risc0-zkvm"]

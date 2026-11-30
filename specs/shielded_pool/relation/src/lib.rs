@@ -37,7 +37,10 @@ pub const fn witness_len_v2(kind: u8) -> usize {
     }
 }
 
-fn digest(tag: &[u8], fields: &[&[u8]]) -> Word {
+/// Domain-separated digest: "VC/pool-research/1\0" ‖ (len32le ‖ field) per
+/// (tag, fields). Public so the node's Tier-3 pool code can pin the exact
+/// scope/leaf/branch/empty/envelope scheme without re-deriving it.
+pub fn digest(tag: &[u8], fields: &[&[u8]]) -> Word {
     let mut hash = Blake2b::<U32>::new();
     Digest::update(&mut hash, b"VC/pool-research/1\0");
     for item in core::iter::once(&tag).chain(fields.iter()) {

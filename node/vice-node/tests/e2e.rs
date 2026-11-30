@@ -80,13 +80,16 @@ fn e2e_chain_mine_tx_sync() {
             vk: Vec::new(),
             sig: Vec::new(),
             note_spend: None,
+            proof_spend: None,
         }],
         outputs: vec![vice_core::tx::TxOut {
             commit: recv_commit.clone(),
             amount: TESTNET.subsidy - 1, // keep 1 VC as "fee"
             note_commit: None,
+            pool_out: None,
         }],
         offer: None,
+        pool_payment: None,
     };
     tx.sign_inputs(&payer_kp.sk, &vk_of(&payer_kp));
     let txid = node1.lock().unwrap().accept_tx(tx).expect("mempool");
@@ -123,13 +126,16 @@ fn e2e_chain_mine_tx_sync() {
             vk: Vec::new(),
             sig: Vec::new(),
             note_spend: None,
+            proof_spend: None,
         }],
         outputs: vec![vice_core::tx::TxOut {
             commit: recv_commit.clone(),
             amount: TESTNET.subsidy - 1,
             note_commit: Some(note_commit_hex.clone()),
+            pool_out: None,
         }],
         offer: None,
+        pool_payment: None,
     };
     tx_note.sign_inputs(&recv_kp.sk, &vk_of(&recv_kp));
     node1.lock().unwrap().accept_tx(tx_note).expect("note funding tx");
@@ -154,13 +160,16 @@ fn e2e_chain_mine_tx_sync() {
                 index: note_index,
                 path: note_path.clone(),
             }),
+            proof_spend: None,
         }],
         outputs: vec![vice_core::tx::TxOut {
             commit: recv2_commit.clone(),
             amount: TESTNET.subsidy - 1,
             note_commit: None,
+            pool_out: None,
         }],
         offer: None,
+        pool_payment: None,
     };
     tx_spend.sign_inputs(&recv_kp2.sk, &vk_of(&recv_kp2));
     node1.lock().unwrap().accept_tx(tx_spend).expect("note spend tx");
@@ -184,13 +193,16 @@ fn e2e_chain_mine_tx_sync() {
                 index: note_index,
                 path: note_path.clone(),
             }),
+            proof_spend: None,
         }],
         outputs: vec![vice_core::tx::TxOut {
             commit: hex::encode(blake2b_256(b"attacker")),
             amount: TESTNET.subsidy - 1,
             note_commit: None,
+            pool_out: None,
         }],
         offer: None,
+        pool_payment: None,
     };
     tx_double.sign_inputs(&recv_kp2.sk, &vk_of(&recv_kp2));
     assert!(node1.lock().unwrap().accept_tx(tx_double).is_err(),
