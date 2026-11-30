@@ -751,7 +751,8 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
     notes_lbl = ctk.CTkLabel(send_card, text="Проверяем ноты…", text_color=DIM,
                              font=("Segoe UI", 12), wraplength=480, justify="left")
     notes_lbl.pack(anchor="w", padx=20)
-    notes_lbl.bind("<Button-1>", lambda _e: submit("reveal"))
+    for reveal_target in (notes_lbl, *notes_lbl.winfo_children()):
+        reveal_target.bind("<Button-1>", lambda _e: submit("reveal"))
     send_info = ctk.CTkLabel(send_card, text="", height=18, text_color=TEXT,
                              font=("Segoe UI", 12), wraplength=480, justify="left")
     send_info.pack(anchor="w", padx=20, pady=(0, 8))
