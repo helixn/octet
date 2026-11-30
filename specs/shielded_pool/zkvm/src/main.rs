@@ -5,7 +5,8 @@ use std::path::Path;
 use anyhow::{bail, ensure, Context, Result};
 use bincode::Options;
 use risc0_zkvm::{ExecutorEnv, InnerReceipt, LocalProver, Prover, ProverOpts, Receipt};
-use vc_payment_relation::{PUBLIC_LEN, WITNESS_LEN};
+use vc_payment_relation::{check, check_v2, witness_len_v2, VERSION_V2, PUBLIC_LEN,
+                          PUBLIC_LEN_V2, WITNESS_LEN};
 
 // Both constants come from the guest built with this verifier.
 include!(concat!(env!("OUT_DIR"), "/methods.rs"));
@@ -26,6 +27,35 @@ fn read_exact_file(path: &Path, size: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Length is the format selector; v2 additionally pins its version byte.
+fn read_payment(path: &Path) -> Result<(Vec<u8>, u8)> {
+    let public = read_limited(path, PUBLIC_LEN_V2 as u64)?;
+    match public.len() {
+        PUBLIC_LEN => Ok((public, 1)),
+        PUBLIC_LEN_V2 => {
+            ensure!(public[0] == VERSION_V2, "expected v2 version byte");
+            Ok((public, VERSION_V2))
+        }
+        _ => bail!("unexpected payment size"),
+    }
+}
+
+fn read_witness(public: &[u8], version: u8, path: &Path) -> Result<Vec<u8>> {
+    let size = if version == VERSION_V2 { witness_len_v2(public[1]) } else { WITNESS_LEN };
+    read_exact_file(path, size)
+}
+
+/// The native predicate mirrors the guest program; running it before proving
+/// fails fast on hostile fixture files.
+fn check_statement(public: &[u8], witness: &[u8], version: u8) -> Result<()> {
+    let decision = if version == VERSION_V2 {
+        check_v2(public, witness)
+    } else {
+        check(public, witness)
+    };
+    decision.map_err(|reason| anyhow::anyhow!("payment rejected: {reason}"))
+}
+
 fn codec() -> impl Options {
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
@@ -34,7 +64,7 @@ fn codec() -> impl Options {
 }
 
 fn verify(public: &[u8], receipt: &Receipt) -> Result<()> {
-    ensure!(public.len() == PUBLIC_LEN, "invalid public statement length");
+    ensure!(matches!(public.len(), PUBLIC_LEN | PUBLIC_LEN_V2), "invalid public statement length");
     ensure!(
         matches!(&receipt.inner, InnerReceipt::Succinct(_)),
         "expected a succinct STARK receipt"
@@ -43,7 +73,8 @@ fn verify(public: &[u8], receipt: &Receipt) -> Result<()> {
     receipt.verify(VC_PAY_GUEST_ID).context("invalid VC proof")
 }
 
-fn prove(public: &[u8], witness: &[u8]) -> Result<Receipt> {
+fn prove(public: &[u8], witness: &[u8], version: u8) -> Result<Receipt> {
+    check_statement(public, witness, version)?;
     let env = ExecutorEnv::builder()
         .write_slice(public)
         .write_slice(witness)
@@ -58,9 +89,9 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
         [cmd, tx, secret, target] if cmd == "prove" => {
-            let public = read_exact_file(tx.as_ref(), PUBLIC_LEN)?;
-            let witness = read_exact_file(secret.as_ref(), WITNESS_LEN)?;
-            let receipt = prove(&public, &witness)?;
+            let (public, version) = read_payment(tx.as_ref())?;
+            let witness = read_witness(&public, version, secret.as_ref())?;
+            let receipt = prove(&public, &witness, version)?;
             let bytes = codec().serialize(&receipt)?;
             let path = Path::new(target);
             let directory = path.parent().filter(|p| !p.as_os_str().is_empty());
@@ -70,7 +101,7 @@ fn main() -> Result<()> {
             println!("proof generated and verified ({} bytes)", bytes.len());
         }
         [cmd, tx, proof] if cmd == "verify" => {
-            let public = read_exact_file(tx.as_ref(), PUBLIC_LEN)?;
+            let (public, _) = read_payment(tx.as_ref())?;
             let receipt = codec().deserialize(&read_limited(proof.as_ref(), MAX_RECEIPT)?)?;
             verify(&public, &receipt)?;
             println!("valid proof for this payment");
