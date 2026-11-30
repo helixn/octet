@@ -169,6 +169,11 @@ def save_wallet(w: dict) -> None:
     for field in ("delivery_pk_hex", "delivery_sk_hex"):
         if w.get(field):
             data[field] = w[field]
+    # Tier-3 pool scan cursor (position + hash of the last streamed pool
+    # block): part of the backup too, a rescan after restore must not trust
+    # a chain the wallet never actually replayed.
+    if w.get("pool_scan_cursor"):
+        data["pool_scan_cursor"] = w["pool_scan_cursor"]
     WALLET_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
     try:  # keep prying eyes off the seed file where the OS supports it
         os.chmod(WALLET_FILE, 0o600)

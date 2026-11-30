@@ -399,22 +399,28 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
                 height = gm.http_json(url + "/api/info", timeout=4)["height"]
                 balance = gm.http_json(url + "/api/balance?commit=" + commit, timeout=4)["balance"]
             except (OSError, ValueError, KeyError):
-                balance_result.put((None, None, None))
+                balance_result.put((None, None, None, None))
                 return
             try:  # silently open any encrypted deliveries addressed to us
                 transfers.closed_scan(url, holder["w"])
-            except (OSError, ValueError, KeyError):
+            except (OSError, ValueError, KeyError, HTTPError):
+                pass
+            pool_summary = None
+            try:  # Tier-3: silent pool rescan (only /api/pool/info + /api/pool/stream)
+                transfers.pool_scan(url, holder["w"], transfers.pool_genesis_id(url))
+                pool_summary = transfers.pool_spendable(holder["w"])
+            except (OSError, ValueError, KeyError, HTTPError):
                 pass
             try:
                 inventory = transfers.note_inventory(url, vk)
             except (OSError, ValueError, KeyError):
                 inventory = None
-            balance_result.put((balance, height, inventory))
+            balance_result.put((balance, height, inventory, pool_summary))
         def apply():
             if revision != balance_revision or commit != wallet_commit() or url != node_url.get():
                 return
             try:
-                balance, height, inventory = balance_result.get_nowait()
+                balance, height, inventory, pool_summary = balance_result.get_nowait()
             except queue.Empty:
                 root.after(80, apply)
                 return
@@ -429,7 +435,7 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
                 send_slider.configure(to=limit, number_of_steps=limit)
                 send_slider.set(selected)
                 send_amount_var.set(str(selected))
-            display_notes(inventory)
+            display_notes(inventory, pool_summary)
         threading.Thread(target=fetch, daemon=True).start()
         apply()
 
@@ -626,14 +632,16 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
 
     busy = False
     next_note = None
+    next_pool_note = None
     def controls():
         state = "disabled" if busy else "normal"
         send_btn.configure(state=state)
         closed_btn.configure(state=state)
 
-    def display_notes(inventory):
-        nonlocal next_note
+    def display_notes(inventory, pool=None):
+        nonlocal next_note, next_pool_note
         next_note = None
+        next_pool_note = None
         if inventory is None:
             notes_lbl.configure(text="Статус нот недоступен. Проверьте подключение к ноде.",
                                 text_color=DIM)
@@ -651,7 +659,19 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
                     parts.append(f"{label}: {totals[state]} VC")
             if next_note:
                 parts.append("нажмите, чтобы раскрыть")
-            notes_lbl.configure(text="   ·   ".join(parts), text_color=CYAN if next_note else DIM)
+            # Tier-3: строка пула берётся из локальных записей notes.json
+            pool_notes = [n for n in wallet_core.load_notes()
+                          if n.get("pool") and not n.get("spent")
+                          and n["vk_hex"] == holder["w"]["vk"].hex()]
+            if pool_notes or pool:
+                next_pool_note = max(pool_notes, key=lambda n: n["amount"],
+                                     default=None)
+                parts.append(f"В пуле: {sum(n['amount'] for n in pool_notes)} VC "
+                             f"({len(pool_notes)} нот)")
+                if next_pool_note and not next_note:
+                    parts.append("нажмите, чтобы вывести из пула")
+            notes_lbl.configure(text="   ·   ".join(parts),
+                                text_color=CYAN if (next_note or next_pool_note) else DIM)
         controls()
 
     closed_mode = False
@@ -665,9 +685,11 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
                                  fg_color=TEXT, hover_color=TEXT, text_color="#140B22",
                                  border_width=0, font=("Segoe UI", 14, "bold"))
             recv_lbl.configure(text="Закрытый адрес получателя (vcp1…)")
-            send_hint.configure(text="Закрытый режим: «Отправить VC» создаст ноты на ключе "
-                                     "получателя и зашифрует доставку — сумм и адрес "
-                                     "получателя наблюдатель не увидит.", text_color=CYAN)
+            send_hint.configure(text="Закрытый режим: «Отправить VC» тратит ноты внутри "
+                                     "shielded-пула — сумм и адрес получателя наблюдатель "
+                                     "не увидит. При нехватке пула кошелёк сначала "
+                                     "пополнит его прозрачной отправкой самому себе.",
+                                text_color=CYAN)
         else:
             closed_btn.configure(text="Закрыть перевод",
                                  fg_color=PANEL2, hover_color=BORDER, text_color=TEXT,
@@ -678,12 +700,15 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
                                 text_color=DIM)
 
     def submit(action):
-        nonlocal busy, next_note, balance_revision
-        if busy or (action == "reveal" and next_note is None):
+        nonlocal busy, next_note, next_pool_note, balance_revision
+        if busy or (action == "reveal" and next_note is None
+                    and next_pool_note is None):
             return
         wallet, url = holder["w"], node_url.get()
-        amount, dest, note = int(send_amount_var.get()), to_commit.get().strip(), next_note
+        amount, dest = int(send_amount_var.get()), to_commit.get().strip()
+        note, pool_note = next_note, next_pool_note
         sending_closed = action == "send" and closed_mode
+        pool_exit_mode = action == "reveal" and note is None and pool_note is not None
         if sending_closed and not dest:
             send_info.configure(text="Введите закрытый адрес получателя (vcp1…).",
                                 text_color=DIM)
@@ -691,21 +716,46 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
         busy = True
         balance_revision += 1
         controls()
-        send_info.configure(text=("Печатаем закрытые ноты и шифруем доставку…"
-                                  if sending_closed else
-                                  "Проверяем и отправляем транзакцию…"), text_color=DIM)
+        send_info.configure(
+            text=("пул: доказательство генерируется…" if sending_closed else
+                  "Готовим выход из пула…" if pool_exit_mode else
+                  "Проверяем и отправляем транзакцию…"), text_color=DIM)
         result = queue.Queue()
 
         def work():
             try:
                 if action == "reveal":
-                    txid = transfers.reveal(url, wallet, note)
-                    label = f"Раскрытие {note['amount']} VC"
+                    if pool_exit_mode:
+                        genesis = transfers.pool_genesis_id(url)
+                        txid, _info = transfers.pool_exit(
+                            url, wallet, genesis, pool_note["commit_hex"],
+                            pool_note["amount"], 0)
+                        label = f"Выход из пула {pool_note['amount']} VC"
+                    else:
+                        txid = transfers.reveal(url, wallet, note)
+                        label = f"Раскрытие {note['amount']} VC"
                 elif sending_closed:
-                    _, info = transfers.closed_send(url, wallet, dest, amount)
-                    result.put((f"Закрытый перевод {amount} VC: ноты на ключе получателя, "
-                                f"{info['parcels']} шифрованных посылок уходят на ноду "
-                                f"с задержкой · {info['funding_txid'][:12]}…", GREEN))
+                    # Tier-3: трата внутри пула; нехватка пула закрывается
+                    # прозрачным пополнением самому себе (журнал kind=2, fee 0).
+                    if not transfers.pool_prove.AVAILABLE:
+                        raise ValueError(transfers.pool_prove.UNAVAILABLE)
+                    genesis = transfers.pool_genesis_id(url)
+                    topped_up = max(0, amount - transfers.pool_spendable(wallet)["total"])
+                    if topped_up:
+                        transfers.pool_deposit(url, wallet, genesis, topped_up, 0)
+                        deadline = time.monotonic() + 180
+                        while transfers.pool_spendable(wallet)["total"] < amount \
+                                and time.monotonic() < deadline:
+                            time.sleep(3)
+                            try:
+                                transfers.pool_scan(url, wallet, genesis)
+                            except (OSError, ValueError, KeyError, HTTPError):
+                                pass
+                    transfers.pool_send(url, wallet, genesis, dest, amount, 0)
+                    prelude = (f"Не хватало пула — пополнили {topped_up} VC "
+                               "прозрачно себе; " if topped_up else "")
+                    result.put((f"{prelude}закрытый перевод {amount} VC ушёл "
+                                f"в ноду · {dest[:12]}…", GREEN))
                     return
                 else:
                     txid = transfers.transfer(url, wallet, amount, dest if action == "send" else None)
@@ -721,7 +771,7 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
                 result.put((f"Ошибка кошелька ({type(error).__name__}). Проверьте баланс.", RED))
 
         def finish():
-            nonlocal busy, next_note
+            nonlocal busy, next_note, next_pool_note
             try:
                 message, color = result.get_nowait()
             except queue.Empty:
@@ -729,6 +779,7 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
                 return
             busy = False
             next_note = None
+            next_pool_note = None
             controls()
             if wallet is holder["w"] and url == node_url.get():
                 send_info.configure(text=message, text_color=color)

@@ -12,6 +12,10 @@ fn main() {
     let mut peers: Vec<String> = Vec::new();
     let mut miner_commit = String::new();
     let mut mainnet = false;
+    // M1 dry-run switch (see vice_node::NodeState::set_pool_no_verify):
+    // NEVER enabled by default. Local test tooling only, until real succinct
+    // receipts land (M0-b); no RPC/p2p path can flip it.
+    let mut dev_pool_no_verify = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -27,6 +31,7 @@ fn main() {
             "--peer" => peers.push(args.next().unwrap_or_default()),
             "--miner-commit" => miner_commit = args.next().unwrap_or_default(),
             "--mainnet" => mainnet = true,
+            "--dev-pool-no-verify" => dev_pool_no_verify = true,
             _ => {}
         }
     }
@@ -53,6 +58,12 @@ fn main() {
     let state = Arc::new(Mutex::new(vice_node::NodeState::new(
         params, datadir, miner_commit, peers,
     )));
+    if dev_pool_no_verify {
+        eprintln!("!!! WARNING: --dev-pool-no-verify — pool receipt \
+                   verification is DISABLED (M1 dry-run, test only). \
+                   Do NOT run this on any real network. !!!");
+        state.lock().expect("lock").set_pool_no_verify(true);
+    }
     vice_node::NodeState::start_p2p(Arc::clone(&state), p2p_port);
     let sync_state = Arc::clone(&state);
     std::thread::spawn(move || loop {

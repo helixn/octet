@@ -389,3 +389,419 @@ def import_note(opening: dict) -> list:
         opening["note_commit"], opening["vk_hex"], opening["amount"],
         opening["rho_hex"], opening["r_hex"])
     return [opening["note_commit"]]
+
+
+# ===================== Tier-3 shielded pool (SPEC-v2, M2b) =====================
+# Журналы на 284 байта собирает pool_model, ноты шифрует note_delivery (vcp1),
+# дерево и аннуляторы кошелёк строит локально по публичному потоку
+# GET /api/pool/stream. Приватность соблюдена: ноду кошелёк спрашивает
+# только про /api/pool/info и /api/pool/stream — никаких запросов по коммиту
+# ноты или адресу vcp1. Доказательство отдаёт pool_prove (внешний генератор
+# М0-б); под --dev-pool-no-verify нода читает один журнал платежа и
+# игнорирует байты receipt — живой тест подменяет prove фиктивной выдачей.
+import base64 as _base64
+
+import pool_model
+import pool_prove
+
+# Идентично vice_core::tx::pool_owner_message: подпись владельца пул-ноты
+# идёт по доменно-разделённому сообщению, а не по голому txid.
+POOL_OWNER_PREFIX = b"pool-owner"
+
+
+def pool_genesis_id(url) -> str:
+    """Идентификатор генисис-блока ноды: BLAKE2b-256 заголовка блока 0
+    в канонической сериализации serde_json (порядок полей Rust-структуры)."""
+    header = http_json(url + "/api/block/0", timeout=5)["header"]
+    ordered = {key: header[key] for key in
+               ("version", "height", "prev_hash", "merkle_root", "timestamp",
+                "target", "seed_block", "note_root", "nonce", "solution")}
+    return hashlib.blake2b(json.dumps(ordered, separators=(",", ":")).encode(),
+                           digest_size=32).hexdigest()
+
+
+def pool_scope_of(genesis_id_hex: str) -> bytes:
+    """Область пула этой цепи: digest(b"scope", genesis_id, pool_id)."""
+    return pool_model.pool_scope(bytes.fromhex(genesis_id_hex))
+
+
+def _pool_info(url) -> dict:
+    return http_json(url + "/api/pool/info", timeout=5)
+
+
+def pool_feed(url, after=-1, limit=20) -> list:
+    """Записи потока пула после высоты `after`: все страницы (limit <= 20)."""
+    records, cursor = [], after
+    while True:
+        page = http_json(f"{url}/api/pool/stream?after={cursor}"
+                         f"&limit={min(limit, 20)}", timeout=8)
+        records += page["blocks"]
+        if not page.get("more"):
+            return records
+        cursor = page["next"]
+
+
+def _pool_context(url, wallet, genesis_id_hex):
+    """(область пула, кошелёк доставки) с проверкой сети и ключей кошелька."""
+    scope = pool_scope_of(genesis_id_hex)
+    if _pool_info(url).get("scope") != scope.hex():
+        raise ValueError("Нода относится к другой сети — пул недоступен.")
+    if not wallet.get("delivery_sk_hex"):
+        raise ValueError("В кошельке нет ключа доставки — обновите кошелёк.")
+    return scope, note_delivery.DeliveryWallet.from_runtime(wallet)
+
+
+def _pool_signed_transaction(url, wallet, inputs, outputs, pool_payment=None):
+    """Собирает транзакцию на ноде (txid считает нода) и подписывает входы.
+
+    Прозрачные входы подписывают txid, proof-вход — сообщение владельца
+    пула blake2b(b"pool-owner" ‖ txid), как требуют node::accept_tx и
+    validate_block."""
+    body = {"inputs": inputs, "outputs": outputs}
+    if pool_payment is not None:
+        body["pool_payment"] = pool_payment
+    built = http_json(url + "/api/tx_unsigned", body)
+    tx = json.loads(built["tx"])
+    txid = bytes.fromhex(built["txid"])
+    owner_sig = ML_DSA_65.sign(wallet["sk"], hashlib.blake2b(
+        POOL_OWNER_PREFIX + txid, digest_size=32).digest())
+    plain_sig = ML_DSA_65.sign(wallet["sk"], txid)
+    for entry in tx["inputs"]:
+        entry["vk"] = list(wallet["vk"])
+        entry["sig"] = list(owner_sig if entry.get("proof_spend") else plain_sig)
+    return built["txid"], tx
+
+
+def _pool_out(commit: bytes, envelope: bytes) -> dict:
+    """Запись pool_out: коммит ноты, хеш оболочки и сам шифротекст (vcp1)."""
+    return {"commit": commit.hex(), "amount": 0, "pool_out": {
+        "commit": commit.hex(),
+        "envhash": note_delivery.envelope_hash(envelope).hex(),
+        "envelope": _base64.b64encode(envelope).decode()}}
+
+
+def _pool_seal(delivery_pk: bytes, scope: bytes, index: int, owner: bytes,
+               value: int, rho: bytes) -> tuple[bytes, bytes]:
+    """Запечатывает ноту (value, rho) получателю; возвращает (оболочку, коммит)."""
+    commit = pool_model.note_commit(owner, value, rho, scope=scope)
+    envelope = note_delivery.seal_opaque(delivery_pk, scope, index, commit,
+                                         value, rho)
+    return envelope, commit
+
+
+def _pool_broadcast(url, tx) -> str:
+    try:
+        return http_json(url + "/api/tx", tx, timeout=20)["accepted"]
+    except HTTPError as error:
+        detail = ""
+        if error.code == 400:
+            try:
+                detail = ": " + str(json.loads(error.read()).get("error"))
+            except (ValueError, KeyError):
+                pass
+        raise ValueError("Нода отклонила пул-транзакцию (HTTP 400)"
+                         + detail) from None
+
+
+def _pool_own_notes(wallet) -> list:
+    """Пуловые записи кошелька (включая помеченные потраченными)."""
+    my_vk = wallet["vk"].hex()
+    return [n for n in wallet_core.load_notes()
+            if n.get("pool") and n["vk_hex"] == my_vk]
+
+
+def _pool_note(wallet, commit_hex: str) -> dict:
+    """Своя неизрасходованная пул-нота по коммиту — иначе понятная ошибка."""
+    note = next((n for n in _pool_own_notes(wallet)
+                 if n["commit_hex"] == commit_hex), None)
+    if note is None:
+        raise ValueError("Такой ноты нет в кошельке — обновите баланс.")
+    if note.get("spent"):
+        raise ValueError("Эта нота уже потрачена — обновите баланс.")
+    if not note.get("pool_siblings") or not note.get("anchor_hex"):
+        raise ValueError("Для ноты нет пути Меркла — обновите баланс.")
+    return note
+
+
+def _pool_nullifier(delivery, note, scope: bytes) -> bytes:
+    """Ключевой аннулятор ноты: BLAKE2b(digest(b"spend-tag", scope, commit,
+    позиция), ключ nk) — позиция у ноты постоянна на всё время её жизни."""
+    return pool_model.keyed_nullifier(
+        delivery.nullifier_key, scope, bytes.fromhex(note["commit_hex"]),
+        note["pool_position"])
+
+
+def _pool_witness(payment: bytes, wallet, delivery, note, out_notes, scope: bytes) -> bytes:
+    """6569-байтное свидетельство расхода: вход, позиция, путь, выходы, подпись."""
+    siblings = tuple(bytes.fromhex(s) for s in note["pool_siblings"])
+    if pool_model.root(scope, bytes.fromhex(note["commit_hex"]),
+                       note["pool_position"],
+                       siblings) != bytes.fromhex(note["anchor_hex"]):
+        raise ValueError("Нота устарела после перестройки цепи — обновите баланс.")
+    input_note = (pool_model.owner_from_wallet(wallet, scope), note["amount"],
+                  bytes.fromhex(note["rho_hex"]))
+    return pool_model.build_witness_spend(
+        input_note, wallet, note["pool_position"], siblings, out_notes[0],
+        out_notes[1] if len(out_notes) > 1 else None, payment)
+
+
+def _pool_spend(url, wallet, genesis_id_hex, note, kind, out_seals,
+                transparent=(), exit_dest=None, exit_amount=0, fee=0):
+    """Общий расход пул-ноты (перевод и выход): журнал → witness →
+    доказательство → транзакция с одним proof-входом (prev_txid = аннулятор)
+    и подписью владельца поверх сообщения pool-owner."""
+    scope, delivery = _pool_context(url, wallet, genesis_id_hex)
+    sealed = []
+    for index, (delivery_pk, owner, value) in enumerate(out_seals):
+        rho = secrets.token_bytes(32)
+        envelope, commit = _pool_seal(delivery_pk, scope, index, owner, value, rho)
+        sealed.append((envelope, commit, owner, value, rho))
+    anchor = bytes.fromhex(note["anchor_hex"])
+    nullifier = _pool_nullifier(delivery, note, scope)
+    out0, envhash0 = sealed[0][1], note_delivery.envelope_hash(sealed[0][0])
+    if kind == pool_model.KIND_TRANSFER:
+        journal = pool_model.build_payment_v2(
+            kind, scope=scope, anchor=anchor, nullifier=nullifier,
+            out0=out0, envhash0=envhash0,
+            out1=sealed[1][1], envhash1=note_delivery.envelope_hash(sealed[1][0]),
+            fee=fee)
+        out_notes = tuple((item[2], item[3], item[4]) for item in sealed[:2])
+    else:
+        journal = pool_model.build_payment_v2(
+            kind, scope=scope, anchor=anchor, nullifier=nullifier,
+            out0=out0, envhash0=envhash0,
+            exit_dest=exit_dest, exit_amount=exit_amount, fee=fee)
+        out_notes = ((sealed[0][2], sealed[0][3], sealed[0][4]),)
+    receipt = pool_prove.prove(
+        journal, _pool_witness(journal, wallet, delivery, note, out_notes, scope))
+    inputs = [{"prev_txid": journal[68:100].hex(), "out_index": 0,
+               "proof_spend": {"payment": journal.hex(), "receipt": receipt}}]
+    outputs = [_pool_out(item[1], item[0]) for item in sealed] + list(transparent)
+    txid, tx = _pool_signed_transaction(url, wallet, inputs, outputs)
+    return _pool_broadcast(url, tx), {"txid": txid,
+                                      "nullifier": journal[68:100].hex()}
+
+
+def pool_deposit(url, wallet, genesis_id_hex, amount, fee, recipient_wallet=None):
+    """Пополнение пула: прозрачные входы → журнал kind=2 + две ноты.
+
+    Первая нота — вся сумма, вторая — нулевая заглушка: журнал и политика
+    кошелька требуют оба слота заполненными, а перевод расходует ровно одну
+    ноту, поэтому вход обязан быть не меньше суммы перевода. Нода сверяет
+    баланс: Σ прозрачных входов == сдача + deposit_total + fee. Владелец нот —
+    плательщик (или recipient_wallet, который найдёт их своим pool_scan)."""
+    if amount <= 0:
+        raise ValueError("Выберите сумму больше нуля.")
+    if fee < 0:
+        raise ValueError("Комиссия не может быть отрицательной.")
+    scope, _delivery = _pool_context(url, wallet, genesis_id_hex)
+    recipient = recipient_wallet or wallet
+    if recipient is not wallet and not recipient.get("delivery_pk_hex"):
+        raise ValueError("У получателя нет ключа доставки — пополнение невозможно.")
+    recipient_delivery = note_delivery.DeliveryWallet.from_runtime(recipient)
+    owner = pool_model.owner_from_wallet(recipient, scope)
+    self_commit = hashlib.blake2b(wallet["vk"], digest_size=32).hexdigest()
+    coins = http_json(url + "/api/utxos?commit=" + self_commit, timeout=5)["utxos"]
+    total, inputs = 0, []
+    for coin in sorted(coins, key=lambda u: u["amount"], reverse=True)[:50]:
+        inputs.append({"prev_txid": coin["prev_txid"], "out_index": coin["out_index"]})
+        total += coin["amount"]
+        if total >= amount + fee:
+            break
+    if total < amount + fee:
+        raise ValueError(f"Доступно {total} VC, нужно {amount + fee} VC.")
+    change = total - amount - fee
+    parts = [amount, 0]
+    envelopes = [_pool_seal(recipient_delivery.delivery_pk, scope, index,
+                            owner, value, secrets.token_bytes(32))
+                 for index, value in enumerate(parts)]
+    journal = pool_model.build_payment_v2(
+        pool_model.KIND_DEPOSIT, scope=scope,
+        out0=envelopes[0][1], envhash0=note_delivery.envelope_hash(envelopes[0][0]),
+        out1=envelopes[1][1], envhash1=note_delivery.envelope_hash(envelopes[1][0]),
+        deposit_total=amount, fee=fee)
+    outputs = [_pool_out(commit, envelope) for envelope, commit in envelopes]
+    if change > 0:
+        outputs.append({"commit": self_commit, "amount": change})
+    txid, tx = _pool_signed_transaction(url, wallet, inputs, outputs,
+                                        pool_payment=journal.hex())
+    accepted = _pool_broadcast(url, tx)
+    return accepted, {"txid": txid, "payment": journal.hex(),
+                      "deposit_total": amount, "fee": fee,
+                      "change": change, "parts": parts}
+
+
+def pool_send(url, wallet, genesis_id_hex, vcp1_address, amount, fee):
+    """Перевод внутри пула на адрес vcp1: одна своя нота → получатель + сдача.
+
+    Форма журнала M2-б расходует ровно одну ноту (value ≥ amount + fee);
+    если самой крупной ноты не хватает — сообщение «Всего {total} VC,
+    крупнейшая нота — {max} VC». Доказательство строится синхронно здесь,
+    поэтому вызывающий код (GUI) обязан запускать функцию в фоновом потоке."""
+    if amount <= 0:
+        raise ValueError("Выберите сумму больше нуля.")
+    if fee < 0:
+        raise ValueError("Комиссия не может быть отрицательной.")
+    scope, _delivery = _pool_context(url, wallet, genesis_id_hex)
+    recipient_scope, recipient_vk, recipient_nk_hash, recipient_ek = \
+        note_delivery.decode_shielded_address(vcp1_address, scope)
+    recipient_owner = note_delivery.owner_id_from_hashes(
+        recipient_scope, recipient_vk, recipient_nk_hash,
+        note_delivery.delivery_key_hash(recipient_ek))
+    summary = pool_spendable(wallet)
+    if not summary["count"]:
+        raise ValueError("В пуле нет ваших нот — сначала пополните пул "
+                         "прозрачной отправкой самому себе.")
+    if summary["max"] < amount + fee:
+        raise ValueError(f"Всего {summary['total']} VC, крупнейшая нота — "
+                         f"{summary['max']} VC")
+    note = max((n for n in _pool_own_notes(wallet) if not n.get("spent")
+                and n.get("pool_siblings") and n.get("anchor_hex")),
+               key=lambda n: n["amount"])
+    self_delivery = note_delivery.DeliveryWallet.from_runtime(wallet)
+    self_owner = pool_model.owner_from_wallet(wallet, scope)
+    return _pool_spend(
+        url, wallet, genesis_id_hex, note, pool_model.KIND_TRANSFER,
+        out_seals=[(recipient_ek, recipient_owner, amount),
+                   (self_delivery.delivery_pk, self_owner,
+                    note["amount"] - amount - fee)],
+        fee=fee)
+
+
+def pool_exit(url, wallet, genesis_id_hex, commit_hex, amount, fee):
+    """Выход из пула: нота → прозрачный вывод (свой commit, сумма amount).
+
+    Нода требует ровно один прозрачный выход (exit_dest, exit_amount) и
+    реальную ноту сдачи в слоте out0 (при полном выходе — нота с нулевой
+    суммой)."""
+    if amount <= 0:
+        raise ValueError("Выберите сумму больше нуля.")
+    if fee < 0:
+        raise ValueError("Комиссия не может быть отрицательной.")
+    scope, _delivery = _pool_context(url, wallet, genesis_id_hex)
+    note = _pool_note(wallet, commit_hex)
+    if note["amount"] < amount + fee:
+        raise ValueError(f"В ноте {note['amount']} VC, нужно {amount + fee} VC.")
+    dest = hashlib.blake2b(wallet["vk"], digest_size=32).hexdigest()
+    self_delivery = note_delivery.DeliveryWallet.from_runtime(wallet)
+    self_owner = pool_model.owner_from_wallet(wallet, scope)
+    return _pool_spend(
+        url, wallet, genesis_id_hex, note, pool_model.KIND_EXIT,
+        out_seals=[(self_delivery.delivery_pk, self_owner,
+                    note["amount"] - amount - fee)],
+        transparent=[{"commit": dest, "amount": amount}],
+        exit_dest=bytes.fromhex(dest), exit_amount=amount, fee=fee)
+
+
+def pool_spendable(wallet, vk_hex: str | None = None) -> dict:
+    """Сводка доступных пул-нот кошелька для GUI: {total, count, max}."""
+    vk_hex = vk_hex or wallet["vk"].hex()
+    notes = [n for n in wallet_core.load_notes()
+             if n.get("pool") and not n.get("spent") and n["vk_hex"] == vk_hex]
+    return {"total": sum(n["amount"] for n in notes), "count": len(notes),
+            "max": max((n["amount"] for n in notes), default=0)}
+
+
+def _pool_replay(records, scope: bytes):
+    """Локальное дерево по потоку: (дерево, множество аннуляторов,
+    {коммит: (позиция, корень блока создания, siblings на конец блока)})."""
+    tree = pool_model.PoolTreeLocal(scope)
+    spent, seen = set(), {}
+    for record in records:
+        for note in record["created"]:
+            position = tree.push(bytes.fromhex(note["commit"]))
+            seen[note["commit"]] = (position, record["pool_root"])
+        spent.update(record["spent"])
+    for commit in list(seen):
+        position, root = seen[commit]
+        seen[commit] = (position, root, [s.hex() for s in tree.path_of(position)])
+    return tree, spent, seen
+
+
+def pool_scan(url, wallet, genesis_id_hex) -> list:
+    """Тихое сканирование пула по публичному потоку (только stream и info).
+
+    Дерево и аннуляторы строятся заново по всему потоку, поэтому откат цепи
+    обрабатывается сам: ноты, чьи коммиты исчезли из истории, удаляются, а
+    восстановленные аннуляторы снимают отметку «потрачена». Конверты
+    пробуются своим delivery_sk (чужие молча отбрасываются), коммит
+    пересчитывается и сверяется с потоком; нулевые заглушки не записываются.
+    Возвращает список новых нот [{commit_hex, amount}]."""
+    scope, delivery = _pool_context(url, wallet, genesis_id_hex)
+    info = _pool_info(url)
+    cursor = wallet.get("pool_scan_cursor") or {}
+    records = pool_feed(url, -1, 20)
+    last = records[-1] if records else None
+    if cursor.get("hash"):
+        # Перемотка: блок-якорь курсора исчез из потока или изменил хеш —
+        # курсор обнуляется, дерево пересобирается с нуля (см. docstring).
+        anchor_rec = next((r for r in records
+                           if r["height"] == cursor.get("block_height")), None)
+        if anchor_rec is None or anchor_rec["block_hash"] != cursor["hash"]:
+            cursor = {}
+    if cursor and cursor.get("height") == info["height"] \
+            and cursor.get("leaves") is not None:
+        return []  # цепь с прошлого скана не изменилась
+    tree, spent, seen = _pool_replay(records, scope)
+    if tree.root().hex() != info["root"]:
+        raise ValueError("Дерево пула разошлось с нодой — попробуйте позже.")
+    owner = pool_model.owner_from_wallet(wallet, scope)
+    my_vk = wallet["vk"].hex()
+    # 1) сверка с цепью: пропавшие коммиты удаляются, статусы аннуляторов
+    #    пересчитываются (после отката цепи нота может снова стать живой)
+    notes = wallet_core.load_notes()
+    kept, changed = [], False
+    for note in notes:
+        if not note.get("pool"):
+            kept.append(note)
+            continue
+        if note["commit_hex"] not in seen:
+            changed = True
+            continue
+        flag = _pool_nullifier(delivery, note, scope).hex() in spent
+        if note.get("spent") != flag:
+            note["spent"] = flag
+            changed = True
+        kept.append(note)
+    if changed:
+        wallet_core.save_notes(kept)
+        notes = kept
+    own = {n["commit_hex"] for n in notes if n.get("pool")}
+    # 2) новые ноты: каждый конверт потока пробуется обоими индексами слота
+    found = []
+    for record in records:
+        for note in record["created"]:
+            commit_hex = note["commit"]
+            if commit_hex in own:
+                continue
+            envelope = _base64.b64decode(note["envelope_b64"])
+            opened = None
+            for index in (0, 1):
+                opened = note_delivery.open_opaque(
+                    delivery.delivery_sk, scope, index,
+                    bytes.fromhex(commit_hex), envelope)
+                if opened is not None:
+                    break
+            if opened is None or opened[0] <= 0:
+                continue  # чужой конверт или нулевая заглушка
+            value, rho = opened
+            if pool_model.note_commit(owner, value, rho,
+                                      scope=scope).hex() != commit_hex:
+                continue
+            position, root, siblings = seen[commit_hex]
+            nf = pool_model.keyed_nullifier(delivery.nullifier_key, scope,
+                                            bytes.fromhex(commit_hex), position)
+            wallet_core.add_note(commit_hex, my_vk, value, rho.hex(), "",
+                                 funding_txid=str(record["height"]))
+            wallet_core.update_note(commit_hex, pool=True, anchor_hex=root,
+                                    pool_position=position, pool_siblings=siblings,
+                                    spent=nf.hex() in spent)
+            own.add(commit_hex)
+            if nf.hex() not in spent:
+                found.append({"commit_hex": commit_hex, "amount": value})
+    wallet["pool_scan_cursor"] = {
+        "height": info["height"], "leaves": tree.count,
+        "block_height": last["height"] if last else None,
+        "hash": last["block_hash"] if last else None}
+    wallet_core.save_wallet(wallet)
+    return found
