@@ -14,9 +14,8 @@ exists. Crypto is cheap to choose now and brutal to change later.
 
 ## 2. Signatures (decided)
 
-- **Primary: ML-DSA-65** (FIPS 204, module-lattice). Signature ≈ 2.4 KB,
-  public key ≈ 1.3 KB. Transaction size ≈ 4–5 KB — accepted as the price of
-  quantum resistance, budgeted into block size from day one.
+- **Primary: ML-DSA-65** (FIPS 204, module-lattice). The encoded signature
+  is 3,309 bytes and the verification key is 1,952 bytes.
 - **Cold-storage option: SLH-DSA-128s** (FIPS 205, stateless hash-based) for
   wallets that prefer the most conservative assumptions; larger signatures.
 - **Rejected:** Falcon (floating-point signing → side-channel hazard),
@@ -29,39 +28,36 @@ exists. Crypto is cheap to choose now and brutal to change later.
 
 | Tier | Privacy | Quantum-safe? | Complexity |
 |---|---|---|---|
-| 1 — PQ transparent (launch) | receiver hidden (one-time addresses), sender/amount visible | ✅ | low |
-| 2 — note pool without zk | amount + owner hidden, sender-receiver graph broken; tree position visible | ✅ (hashes + ML-DSA only) | medium |
-| 3 — full shielded (zk) | Zcash-grade | needs hash-based SNARKs (Ligero/Brakedown-class) — ECC SNARKs (Groth16/Halo2) are **not** quantum-safe | high / research |
+| 1 — transparent payment | input references, destination commitments and amounts visible | ML-DSA | low |
+| 2 — current note pool | funding visible, spend discloses note and owner | hashes + ML-DSA | medium |
+| 3 — proposed shielded pool | target: hide payer, payee and value of an internal payment from chain observers | proof system and delivery scheme under research | high / research |
 
 ### Tier 1 (v1 launch)
 
-- **One-time addresses via ML-KEM (Kyber, FIPS 203)** — the PQ analogue of
-  stealth addresses: sender encapsulates to the receiver's KEM key; a
-  one-time address is derived from the shared secret. Receiver unlinkability
-  without any trusted setup.
+- One-time addresses using ML-KEM were a design idea. The wallet's ordinary
+  payment pays a public destination commitment supplied by the recipient.
 - Amounts transparent in v1; block explorer shows flows.
 
-### Tier 2 (planned upgrade; protocol reserves the note model at genesis)
+### Tier 2 (implemented opening-based notes)
 
-- Note commitment `c = BLAKE2b-256(ML-DSA-pk ‖ amount ‖ rho ‖ r)`;
-  notes form a merkle tree in consensus state.
-- Spend: reveal `nullifier = BLAKE2b-256(sk ‖ rho)` + merkle path to `c` +
-  ML-DSA signature. Consensus checks: path valid, nullifier unspent, signature
-  matches the address inside `c`.
-- What the observer sees: *a* note of *unknown* amount owned by *unknown*
-  key was spent; the merkle position is visible (clustering risk — accepted
-  trade for skipping zk math).
-- All primitives are hashes + ML-DSA: **fully quantum-resistant without
-  zero-knowledge proofs**.
+- The commitment is `BLAKE2b-256("vice-note" ‖ vk ‖ le64(amount) ‖ rho ‖ r)`.
+  Transparent funding and change expose the total shielded in a funding payment
+  after accounting for fees.
+- The spend publishes the opening (verification key, amount, rho, r), commitment
+  and membership information. Anyone can identify the creation of this exact note.
+  The nullifier is `BLAKE2b-256("vice-nullifier" ‖ rho ‖ commitment)`.
+  See [the implemented encoding](../node/vice-core/src/notes.rs).
 
 ### Tier 3 (research track)
 
-- Full shielded model requires zero-knowledge proofs. ECC-based SNARKs
-  (Groth16, Halo2 — e.g., what NULL uses) die to Shor. Quantum-safe proof
-  systems exist in research (hash-based multilinear SNARKs: Ligero,
-  Brakedown-class) with 100–500 KB proofs and slow provers.
-- Decision: track research; do not ship ECC-SNARK privacy that will later be
-  the chain's quantum liability.
+- The [VC shielded-pool proposal and local payment model](../specs/shielded_pool/README.md)
+  specify private payments and their public boundary. The [off-chain proof
+  prototype](../specs/shielded_pool/zkvm/) implements local STARK generation and
+  verification around the same Rust predicate used by the native cross-checks.
+  On 2026-11-30 the prototype generated a succinct STARK for the synthetic
+  10 VC payment with outputs of 6 and 4 VC. A separate verifier accepted the
+  receipt and rejected a changed payment, a damaged seal and a truncated receipt.
+  Encrypted delivery and consensus verification remain research milestones.
 
 ## 4. Prior art & differentiation
 
@@ -197,15 +193,14 @@ Grover квадратичен по хэшам — 256-бит коммиты по
 
 ### 4.8. Честное ограничение приватности (ноябрь 2026, finding из живого теста)
 
-Текущая Tier 2 модель имеет фундаментальные утечки, которые НЕУСТРАНИМЫ
-без zk-доказательств:
+В текущей модели данные видны в разные моменты жизни ноты.
 
-| Что видит наблюдатель | Почему | Фикс требует |
+| Что видит наблюдатель | Почему | Граница предлагаемого Tier 3 |
 |---|---|---|
-| Сумма при экранировании | прозрачные входы − прозрачная сдача = сумма ноты | Tier 3 (zk) |
-| Связь sender → нота | прозрачный вход → note output в одной tx | Tier 3 или отдельный mint |
-| Связь нота → раскрытие | nullifier → note commit → creation tx | inherent для no-zk |
-| Сумма при раскрытии | opening раскрывает (pk, amount, rho) | Tier 3 (zk) |
+| Общая сумма экранирования | Видны прозрачные входы и сдача | Сумма публичного пополнения остаётся видна |
+| Связь отправителя с созданием нот | Входы и новые ноты записаны в одной транзакции | Источник публичного пополнения остаётся виден |
+| Конкретная потраченная нота | Открытие позволяет пересчитать её коммит | Доказательство скрывает выбранную ноту внутри пула |
+| Сумма и ключ владельца при трате | Вход содержит открытие ноты | Внутренний платёж скрывает эти поля, публичный вывод показывает сумму вывода |
 
 Что Tier 2 ОБЕСПЕЧИВАЕТ:
 - Владелец ноты скрыт за коммитом (H(vk, amount, rho, r) — без opening
@@ -213,6 +208,6 @@ Grover квадратичен по хэшам — 256-бит коммиты по
 - Нота для ДРУГОГО ключа: коммит = H(recipient_vk, ...) — получатель скрыт
 - Nullifier предотвращает двойную трату
 
-Честный вывод для пользователя: «Экранировать свои деньги» = НЕ приватно
-(создание видно). «Отправить кому-то приватно» = получатель скрыт, но
-сумма и отправитель видны. Полная приватность = Tier 3.
+При создании ноты видны источник и общая сумма экранирования. При её трате
+становятся видны ключ владельца, сумма конкретной ноты и связь с её созданием.
+Цель Tier 3 — скрывать эти сведения для платежей внутри отдельного пула.

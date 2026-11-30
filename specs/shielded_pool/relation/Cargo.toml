@@ -1,0 +1,13 @@
+[package]
+name = "vc-payment-relation"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+blake2 = { version = "=0.10.6", default-features = false }
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"] }
+subtle = { version = "=2.6.1", default-features = false }

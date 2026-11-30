@@ -1,0 +1,20 @@
+[package]
+name = "vc-payment-proof"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[package.metadata.risc0]
+methods = ["guest"]
+
+[dependencies]
+anyhow = "1"
+bincode = "1.3.3"
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["client", "prove", "disable-dev-mode"] }
+tempfile = "3"
+vc-payment-relation = { path = "../relation" }
+
+[build-dependencies]
+risc0-build = "=3.0.7"

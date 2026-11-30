@@ -86,10 +86,8 @@ def transfer(url, wallet, amount, recipient=None):
         rho, salt = secrets.token_bytes(32), secrets.token_bytes(32)
         commit = hashlib.blake2b(b"vice-note" + wallet["vk"] + amount.to_bytes(8, "little")
                                  + rho + salt, digest_size=32).hexdigest()
-        # privacy fix (gate review): the commit field carries the NOTE hash,
-        # not the sender's transparent commit — no link between the shield
-        # and the sender's wallet identity. The amount is 0 publicly; the
-        # real amount lives inside the opening, bound by merkle membership.
+        # This output carries only the note hash and a zero amount. The public
+        # inputs and change still identify the funding and its total value.
         output = {"commit": commit, "amount": 0, "note_commit": commit}
     outputs = [output]
     if total > amount:

@@ -4,3 +4,5 @@ pyinstaller>=6
 dilithium-py>=1.5
 qrcode>=8
 mnemonic>=0.20
+mlkem>=1.0
+cryptography>=44

@@ -18,6 +18,56 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
+// ---- shielded-parcel relay journal -----------------------------------------
+// Parcel wire format (fixed 2548 B):
+//   [0..4)     magic "VCP1"
+//   [4..236)   payment (232 B): envelope digests at 128..160 and 192..224
+//   [236..1392)  envelope 0 (1156 B)
+//   [1392..2548) envelope 1 (1156 B)
+// envelope_digest(env) = BLAKE2b-256 digest with domain separator
+// "VC/pool-research/1\0", then for EACH of (tag, then each field in order):
+// len32le(bytes) || bytes. BLAKE2b streaming updates equal hashing the
+// concatenation, so we reuse vice_core::addr::blake2b_256 on a built buffer.
+pub(crate) const PARCEL_LEN: usize = 2548;
+const PARCEL_MAX_RECORDS: usize = 65536;
+
+pub(crate) fn digest(tag: &[u8], fields: &[&[u8]]) -> [u8; 32] {
+    let mut buf: Vec<u8> = Vec::new();
+    buf.extend_from_slice(b"VC/pool-research/1\0");
+    for item in std::iter::once(tag).chain(fields.iter().copied()) {
+        buf.extend_from_slice(&(item.len() as u32).to_le_bytes());
+        buf.extend_from_slice(item);
+    }
+    vice_core::addr::blake2b_256(&buf)
+}
+
+pub(crate) fn envelope_digest(env: &[u8]) -> [u8; 32] {
+    digest(b"envelope", &[env])
+}
+
+/// Strict parcel validation (no journal side effects) — callable from tests.
+pub(crate) fn validate_parcel(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() != PARCEL_LEN {
+        return Err(format!(
+            "parcel must be exactly {PARCEL_LEN} bytes, got {}",
+            bytes.len()
+        ));
+    }
+    if &bytes[0..4] != b"VCP1" {
+        return Err("bad parcel magic (expected VCP1)".into());
+    }
+    let payment = &bytes[4..236];
+    let env0 = &bytes[236..1392];
+    let env1 = &bytes[1392..2548];
+    if payment[128..160] != envelope_digest(env0) {
+        return Err("payment does not bind envelope 0".into());
+    }
+    if payment[192..224] != envelope_digest(env1) {
+        return Err("payment does not bind envelope 1".into());
+    }
+    Ok(())
+}
+
 pub struct NodeState {
     params: Params,
     jobs: HashMap<String, Block>,
@@ -31,6 +81,9 @@ pub struct NodeState {
     mempool: HashMap<String, Transaction>,
     miner_commit: String,
     peers: Vec<String>,
+    /// Shielded-parcel relay journal: fixed 2548-byte records, append-only.
+    shielded_parcels: Vec<Vec<u8>>,
+    shielded_index: HashMap<Vec<u8>, u32>, // raw bytes -> 1-based sequence
 }
 
 impl NodeState {
@@ -54,13 +107,20 @@ impl NodeState {
             mempool: HashMap::new(),
             miner_commit,
             peers,
+            shielded_parcels: Vec::new(),
+            shielded_index: HashMap::new(),
         };
         st.load_or_genesis();
+        st.load_shielded_journal();
         st
     }
 
     fn chain_path(&self) -> PathBuf {
         self.datadir.join("chain.jsonl")
+    }
+
+    fn shielded_path(&self) -> PathBuf {
+        self.datadir.join("shielded_parcels.bin")
     }
 
     fn load_or_genesis(&mut self) {
@@ -183,6 +243,57 @@ impl NodeState {
             .expect("open chain");
         writeln!(f, "{}", serde_json::to_string(block).expect("serialize"))
             .expect("append");
+    }
+
+    /// Load the shielded-parcel journal (fixed-size 2548-byte records).
+    /// A trailing partial record (torn append) is ignored, never replayed.
+    fn load_shielded_journal(&mut self) {
+        let Ok(raw) = std::fs::read(self.shielded_path()) else { return };
+        for chunk in raw.chunks(PARCEL_LEN) {
+            if chunk.len() != PARCEL_LEN {
+                eprintln!(
+                    "shielded journal: ignoring trailing partial record \
+                     ({} B)",
+                    chunk.len()
+                );
+                break;
+            }
+            let rec = chunk.to_vec();
+            let seq = self.shielded_parcels.len() as u32 + 1;
+            self.shielded_index.entry(rec.clone()).or_insert(seq);
+            self.shielded_parcels.push(rec);
+        }
+        if !self.shielded_parcels.is_empty() {
+            println!(
+                "shielded journal loaded: {} parcels",
+                self.shielded_parcels.len()
+            );
+        }
+    }
+
+    /// Validate, deduplicate and append a parcel. Returns its 1-based sequence.
+    pub fn accept_shielded_parcel(&mut self, raw: Vec<u8>)
+                                  -> Result<u32, String> {
+        validate_parcel(&raw)?;
+        if let Some(&seq) = self.shielded_index.get(&raw) {
+            return Ok(seq); // exact duplicate: return the original sequence
+        }
+        if self.shielded_parcels.len() >= PARCEL_MAX_RECORDS {
+            return Err(format!(
+                "shielded journal full ({PARCEL_MAX_RECORDS} records)"
+            ));
+        }
+        use std::io::Write as IoWrite;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.shielded_path())
+            .map_err(|e| format!("cannot open parcel journal: {e}"))?;
+        f.write_all(&raw).map_err(|e| format!("journal append: {e}"))?;
+        let seq = self.shielded_parcels.len() as u32 + 1;
+        self.shielded_index.insert(raw.clone(), seq);
+        self.shielded_parcels.push(raw);
+        Ok(seq)
     }
 
     #[allow(dead_code)]
@@ -946,6 +1057,117 @@ fn route(method: &str, url: &str, body: &str, st: &mut NodeState)
                 (404, "{\"error\":\"not found\"}".into())
             }
         }
+        // Shielded-parcel relay journal: relayers POST hex parcels; any
+        // node can read the feed back. Validation is strict (see
+        // validate_parcel); duplicates return the original sequence.
+        ("POST", "/api/v1/shielded/parcels") => {
+            match serde_json::from_str::<serde_json::Value>(body) {
+                Ok(v) => {
+                    let Some(parcel_hex) = v.get("parcel").and_then(|p| p.as_str())
+                    else {
+                        return (400, "{\"error\":\"parcel (hex) required\"}"
+                            .into());
+                    };
+                    match hex::decode(parcel_hex) {
+                        Ok(raw) => match st.accept_shielded_parcel(raw) {
+                            Ok(sequence) => (
+                                200,
+                                serde_json::json!({"sequence": sequence})
+                                    .to_string(),
+                            ),
+                            Err(e) => (400,
+                                serde_json::json!({"error": e}).to_string()),
+                        },
+                        Err(e) => (400,
+                            serde_json::json!({"error":
+                                format!("bad parcel hex: {e}")}).to_string()),
+                    }
+                }
+                Err(e) => (400,
+                    serde_json::json!({"error": e.to_string()}).to_string()),
+            }
+        }
+        ("GET", "/api/v1/shielded/parcels") => {
+            let after = q("after")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0)
+                .max(0) as usize;
+            let limit = q("limit")
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(32)
+                .clamp(1, 32);
+            let total = st.shielded_parcels.len();
+            let from = after.min(total);
+            let to = (from + limit).min(total);
+            let parcels: Vec<String> = st.shielded_parcels[from..to]
+                .iter()
+                .map(hex::encode)
+                .collect();
+            let next = from + parcels.len();
+            (200, serde_json::json!({
+                "parcels": parcels,
+                "next": next,
+                "more": next < total,
+            })
+                .to_string())
+        }
         _ => (404, "{\"error\":\"unknown route\"}".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Deterministic pseudo-random envelope (xorshift64* — no rand dep).
+    fn envelope(seed: u64) -> Vec<u8> {
+        let mut s = seed | 1;
+        (0..1156)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                (s.wrapping_mul(0x2545F4914F6CDD1D) >> 24) as u8
+            })
+            .collect()
+    }
+
+    fn assemble(magic: &[u8; 4], env0: &[u8], env1: &[u8]) -> Vec<u8> {
+        let mut payment = vec![0u8; 232];
+        payment[128..160].copy_from_slice(&envelope_digest(env0));
+        payment[192..224].copy_from_slice(&envelope_digest(env1));
+        let mut p = magic.to_vec();
+        p.extend_from_slice(&payment);
+        p.extend_from_slice(env0);
+        p.extend_from_slice(env1);
+        assert_eq!(p.len(), PARCEL_LEN);
+        p
+    }
+
+    #[test]
+    fn parcel_validation_accepts_binds_and_rejects() {
+        let env0 = envelope(0xDEADBEEF);
+        let env1 = envelope(0x12345678);
+        assert_eq!(env0.len(), 1156);
+        assert_eq!(env1.len(), 1156);
+
+        // valid parcel
+        let good = assemble(b"VCP1", &env0, &env1);
+        validate_parcel(&good).expect("valid parcel must be accepted");
+
+        // (a) one flipped byte in env0 breaks the payment[128..160] binding
+        let mut flip = good.clone();
+        flip[236 + 500] ^= 0x01;
+        assert!(validate_parcel(&flip).is_err(), "flipped env0 byte accepted");
+
+        // (b) wrong prefix
+        let mut bad_magic = good.clone();
+        bad_magic[0..4].copy_from_slice(b"VCP2");
+        assert!(validate_parcel(&bad_magic).is_err(), "bad magic accepted");
+
+        // (c) truncated by one byte
+        let mut short = good.clone();
+        short.truncate(PARCEL_LEN - 1);
+        assert!(validate_parcel(&short).is_err(), "length 2547 accepted");
     }
 }

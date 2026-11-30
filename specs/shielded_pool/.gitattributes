@@ -1,0 +1,3 @@
+run_proof.sh text eol=lf
+prepare_linux.sh text eol=lf
+VC-Proof.cmd text eol=crlf
