@@ -454,21 +454,29 @@ def _pool_context(url, wallet, genesis_id_hex):
 def _pool_signed_transaction(url, wallet, inputs, outputs, pool_payment=None):
     """Собирает транзакцию на ноде (txid считает нода) и подписывает входы.
 
-    Прозрачные входы подписывают txid, proof-вход — сообщение владельца
-    пула blake2b(b"pool-owner" ‖ txid), как требуют node::accept_tx и
-    validate_block."""
+    Прозрачные входы подписывает настоящий ключ владельца UTXO — это его
+    деньги, здесь владение и должно быть видно. Proof-вход подписывает
+    ЭФЕМЕРНЫЙ ключ: настоящая привязка к ноте живёт внутри доказательства
+    (ключевой nullifier + подпись скрытого владельца в witness), а узлу
+    нужна только формальная проверка. Своим vk такой вход склеивал бы
+    пополнения и траты одного кошелька — аудит Tier-3 это и показал."""
     body = {"inputs": inputs, "outputs": outputs}
     if pool_payment is not None:
         body["pool_payment"] = pool_payment
     built = http_json(url + "/api/tx_unsigned", body)
     tx = json.loads(built["tx"])
     txid = bytes.fromhex(built["txid"])
-    owner_sig = ML_DSA_65.sign(wallet["sk"], hashlib.blake2b(
-        POOL_OWNER_PREFIX + txid, digest_size=32).digest())
     plain_sig = ML_DSA_65.sign(wallet["sk"], txid)
+    ephemeral_vk, ephemeral_sk = ML_DSA_65.key_derive(secrets.token_bytes(32))
+    owner_sig = ML_DSA_65.sign(ephemeral_sk, hashlib.blake2b(
+        POOL_OWNER_PREFIX + txid, digest_size=32).digest())
     for entry in tx["inputs"]:
-        entry["vk"] = list(wallet["vk"])
-        entry["sig"] = list(owner_sig if entry.get("proof_spend") else plain_sig)
+        if entry.get("proof_spend"):
+            entry["vk"] = list(ephemeral_vk)
+            entry["sig"] = list(owner_sig)
+        else:
+            entry["vk"] = list(wallet["vk"])
+            entry["sig"] = list(plain_sig)
     return built["txid"], tx
 
 
