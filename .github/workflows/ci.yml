@@ -42,3 +42,6 @@ jobs:
       - name: consensus tests — bit-exact vs the Python oracle
         run: cargo test --release --workspace
         working-directory: node
+      - name: Consensus tests with the succinct STARK verifier
+        run: cargo test --locked --release --workspace --features zk
+        working-directory: node

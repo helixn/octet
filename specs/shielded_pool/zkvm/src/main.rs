@@ -88,6 +88,14 @@ fn prove(public: &[u8], witness: &[u8], version: u8) -> Result<Receipt> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
+        [cmd, directory] if cmd == "export-guest" => {
+            let image = risc0_zkvm::compute_image_id(VC_PAY_GUEST_ELF)?;
+            ensure!(image.as_words() == VC_PAY_GUEST_ID, "embedded guest image ID mismatch");
+            let directory = Path::new(directory);
+            std::fs::create_dir(directory)?;
+            std::fs::write(directory.join("vc-pay-guest.bin"), VC_PAY_GUEST_ELF)?;
+            std::fs::write(directory.join("image_id.txt"), format!("{image}\n"))?;
+        }
         [cmd, tx, secret, target] if cmd == "prove" => {
             let (public, version) = read_payment(tx.as_ref())?;
             let witness = read_witness(&public, version, secret.as_ref())?;
@@ -106,7 +114,7 @@ fn main() -> Result<()> {
             verify(&public, &receipt)?;
             println!("valid proof for this payment");
         }
-        _ => bail!("usage: vc-payment-proof prove PAYMENT WITNESS RECEIPT | verify PAYMENT RECEIPT"),
+        _ => bail!("usage: vc-payment-proof export-guest DIRECTORY | prove PAYMENT WITNESS RECEIPT | verify PAYMENT RECEIPT"),
     }
     Ok(())
 }

@@ -7,27 +7,22 @@
 //! the reference prover is accepted byte-for-byte. The final risc0
 //! verification lives in `receipt_verify` — the ONLY place that touches
 //! `risc0_zkvm` — so every earlier layer (hex, base64, bincode, journal
-//! binding) is testable with synthetic inputs, and M0-b swaps the image id
-//! without touching consensus logic.
+//! binding) is testable separately.
 //!
-//! ⚠ The risc0 layer sits behind the `zk` cargo feature: risc0-zkvm 3.1.0
-//! does not compile for Windows targets (src/host/client/prove/default.rs
-//! imports `std::os::unix::net::UnixStream` unconditionally — E0432/E0433
-//! under any feature set that includes `client`). Without `zk`,
-//! `verify_pool_payment` accepts NOTHING (fail-closed, the safe direction);
-//! the Linux build of M0-b enables the feature.
+//! The `zk` feature includes the portable receipt verifier. Without this
+//! feature the node rejects pool payments that require verification.
 #[cfg(feature = "zk")]
 use bincode::Options;
 #[cfg(feature = "zk")]
-use risc0_zkvm::{InnerReceipt, Receipt};
+use risc0_zkvm::{InnerReceipt, Receipt, VerifierContext};
 
-/// Guest image id of the VC pool proof program.
-/// ⚠ PLACEHOLDER for M1: pinned to all-zero until M0-b freezes the real
-/// image id of the compiled guest. Every non-placeholder receipt fails
-/// verification against it, which is the safe direction — M1 flows are
-/// exercised through the `#[cfg(test)]` verification bypass in the node
-/// and core flow tests. NEVER publish a network with this constant live.
-pub const VC_POOL_GUEST_ID: [u8; 32] = [0u8; 32];
+/// Image ID computed by RISC Zero from the v2 guest used for the transfer fixture.
+pub const VC_POOL_GUEST_ID: [u8; 32] = [
+    0xa6, 0x7c, 0xfd, 0x95, 0x06, 0x26, 0x44, 0xf2,
+    0x5e, 0x5b, 0x7b, 0xee, 0xeb, 0x07, 0x9c, 0x5b,
+    0x6a, 0x3b, 0x29, 0xa2, 0x12, 0x0e, 0xb7, 0x1c,
+    0xd9, 0x95, 0x0d, 0x96, 0x85, 0x5c, 0xaa, 0xa6,
+];
 
 /// MAX_RECEIPT in the zkvm verifier CLI: the bincode allocation limit.
 #[cfg(feature = "zk")]
@@ -65,7 +60,8 @@ pub fn decode_receipt_b64(receipt_b64: &str) -> Result<Receipt, String> {
             receipt_b64.len()
         ));
     }
-    let bytes = base64_decode(receipt_b64, RECEIPT_LIMIT as usize)?;
+    let bytes = base64_decode(receipt_b64, RECEIPT_LIMIT as usize)
+        .map_err(|e| format!("invalid receipt base64: {e}"))?;
     codec()
         .deserialize::<Receipt>(&bytes)
         .map_err(|_| "malformed receipt encoding".to_string())
@@ -95,8 +91,7 @@ pub fn verify_pool_payment(payment_hex: &str, receipt_b64: &str)
 
 /// Fail-closed fallback without the `zk` feature: the journal layer runs,
 /// the statement is then rejected (no receipt can be verified on a build
-/// that cannot verify receipts). Consensus stays safe; enable `zk` (M0-b,
-/// Linux) to turn real verification on.
+/// that cannot verify receipts).
 #[cfg(not(feature = "zk"))]
 pub fn verify_pool_payment(payment_hex: &str, _receipt_b64: &str)
                            -> Result<[u8; 284], String> {
@@ -104,8 +99,7 @@ pub fn verify_pool_payment(payment_hex: &str, _receipt_b64: &str)
     if payment.len() != crate::pool::JOURNAL_LEN {
         return Err("journal length".into()); // unreachable: decode checks
     }
-    Err("receipt verification unavailable: node built without the zk \
-         feature (risc0-zkvm needs a unix target)".into())
+    Err("receipt verification unavailable: node built without the zk feature".into())
 }
 
 #[cfg(feature = "zk")]
@@ -119,8 +113,12 @@ fn codec() -> impl Options {
 /// The one risc0 entry point (see module docs for why it stays alone).
 #[cfg(feature = "zk")]
 fn receipt_verify(receipt: &Receipt, image_id: &[u8; 32]) -> Result<(), String> {
+    // Use the succinct verifier's standard parameters independently of RISC0_DEV_MODE.
+    let context = VerifierContext::empty()
+        .with_suites(VerifierContext::default_hash_suites())
+        .with_succinct_verifier_parameters(Default::default());
     receipt
-        .verify(image_id)
+        .verify_with_context(&context, *image_id)
         .map_err(|e| e.to_string())
 }
 
@@ -162,7 +160,7 @@ pub fn base64_decode(input: &str, max_out: usize) -> Result<Vec<u8>, String> {
         ));
     }
     let mut out = Vec::with_capacity(decoded_len);
-    for chunk in bytes.chunks(4) {
+    for (index, chunk) in bytes.chunks_exact(4).enumerate() {
         // canonical padding: '=' only as the final one or two characters
         let data_len = match (chunk[2], chunk[3]) {
             (b'=', b'=') => 2,
@@ -174,6 +172,9 @@ pub fn base64_decode(input: &str, max_out: usize) -> Result<Vec<u8>, String> {
                 4
             }
         };
+        if data_len < 4 && (index + 1) * 4 != bytes.len() {
+            return Err("base64 padding before the final quartet".into());
+        }
         let mut acc: u32 = 0;
         for &c in &chunk[..data_len] {
             let v = b64_value(c).ok_or("invalid base64 character")?;
@@ -225,6 +226,17 @@ mod tests {
     use super::*;
     use crate::pool::JOURNAL_LEN;
 
+    #[cfg(feature = "zk")]
+    #[test]
+    fn genuine_receipt_is_bound_to_the_guest_image() {
+        let bytes = include_bytes!("../tests/fixtures/tier3-transfer-v2/transfer_receipt.bin");
+        let receipt = decode_receipt_b64(&base64_encode(bytes)).unwrap();
+        receipt_verify(&receipt, &VC_POOL_GUEST_ID).unwrap();
+        let mut other_image = VC_POOL_GUEST_ID;
+        other_image[0] ^= 1;
+        assert!(receipt_verify(&receipt, &other_image).is_err());
+    }
+
     #[test]
     fn base64_accept_reject_vectors() {
         // canonical vectors (RFC 4648 family)
@@ -245,6 +257,7 @@ mod tests {
         assert!(base64_decode("Zm9vYg", 16).is_err());
         // reject: '=' in the first two slots / data after padding
         assert!(base64_decode("=m9v", 16).is_err());
+        assert!(base64_decode("Zg==Yg==", 16).is_err());
         assert!(base64_decode("Z=9v", 16).is_err());
         assert!(base64_decode("Zm9v=YmFy", 16).is_err());
         assert!(base64_decode("Zm9vYmFy==", 16).is_err(), "overlong padding");
