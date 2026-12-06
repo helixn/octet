@@ -1,0 +1,73 @@
+MANIFEST — LAN-проверка генератора VC-доказательств (2026-12-06)
+=================================================================
+
+Хост: alex@192.168.8.115 (Ubuntu 24.04, 28 ядер, 31 ГБ RAM; статический IP
+закреплён на роутере). sudo НЕ требовался ни на одном шаге (все apt-пакеты
+build-essential/cmake/pkg-config/libssl-dev/protobuf-compiler/python3-venv уже
+установлены).
+
+Инструменты (rzup show / rustup):
+  rzup 0.6.0, rzup home ~/.risc0
+  cargo-risczero 3.1.0 | r0vm 3.1.0 | rust 1.97.0 (rustup toolchain "risc0")
+  host: rustc/cargo 1.100.1 stable (x86_64-unknown-linux-gnu)
+
+Бинарь генератора:
+  alex@192.168.8.115:~/vc-prover/bin/vc-payment-proof
+  sha256 809573b645d6bcdbdf061bf9619440c353541d73aba3f25acaf86fdcb6bb7154, 65764216 Б
+  VC_POOL_PROVER-путь для GUI: alex@192.168.8.115:~/vc-prover/bin/vc-payment-proof
+  Сборка: cargo build --release --offline (CARGO_TARGET_DIR=~/.cache/vc-payment-proof/target,
+  17m59s с нуля + перелинковка 1.5s после подмены гостя).
+
+Image ID (export-guest): a67cfd95062644f25e5b7beeeb079c5b6a3b29a2120eb71cd9950d96855caaa6
+  СОВПАДАЕТ с пинингом node/vice-core/src/proof.rs (VC_POOL_GUEST_ID) — YES.
+  Проверка встроена в export-guest (compute_image_id встроенного гостя == ID).
+
+Канонический гость (источник истины):
+  build/guest-v2/vc-pay-guest.bin (Windows, 377808 Б, артефакт SSH-генерации 01.12)
+  sha256 ff558b24b1dee9a1c184fcdd46480669efa1e55ec2ac22be608d7d19edd83fa1
+  r0vm 3.1.0 --id этого файла == a67cfd95... Проверялось на сервере.
+  Экспортированный сервером guest/vc-pay-guest.bin ПОБайТОВО идентичен канону.
+  Важно: ни одна локальная пересборка гостя из текущих исходников id НЕ даёт —
+  сборка 30.11 даёт 11ee9e78..., сборка 06.12 со свежими lock — d45ba0a0...
+  (расхождение транзитивных no_std-зависимостей гостя; risc0-крейты 3.1.0 совпадают).
+  Канонический бинарь подменён в guest-выходе (~/.cache/vc-payment-proof/target/
+  riscv-guest/.../release/vc_pay_guest = user-ELF, извлечённый ProgramBinary::decode
+  из канона, roundtrip точный, kernel == risc0-zkos-v1compat 2.2.3); сборка хоста
+  пересобрана поверх него. Воспроизводимость гостя из исходников — отдельная задача
+  (нужен lock-era 01.12 или пиннинг bin'а по sha256).
+
+Реальный прогон доказательства (фикстура Tier-3 v2 transfer):
+  payment.bin   284 Б   sha256 d50afb17eb4f8626afedfe2b9c14a2f95e5cf1130f4af79c82d3f27aaccf290b
+                        (байт-в-байт == node/vice-core/tests/fixtures/tier3-transfer-v2,
+                         регенерирован proof_fixture.example_transfer_v2() на сервере)
+  witness.bin  6569 Б   sha256 47f9c0f9d3e0b8cecb0ba62daae42f87c2406b275bc31a54287eb561b7861f98
+                        (сгенерирован на сервере: venv + dilithium-py==1.5.1,
+                         python3 -m specs.shielded_pool.proof_fixture --v2)
+  prove → receipt_lan.bin 223794 Б  sha256 bff1a9df0563d0daa1538c7ec16d267c6ae7191c693d285c94fb5232e6d218bd
+  Время prove (wall): 12m48.156s (user 322m36.348s, ~25 ядер) — UX-замер для GUI.
+  Внутри prove встроен verify → "proof generated and verified".
+  Независимый verify на сервере:
+    vc-payment-proof verify payment.bin receipt_lan.bin → "valid proof for this payment"
+  Контроль на декабрьской фикстуре (transfer_receipt.bin, sha edd4ebbb...):
+    vc-payment-proof verify payment.bin transfer_receipt.bin → "valid proof for this payment"
+
+Lock-файлы этой серверной сборки хоста (06.12, НЕ воспроизводят канон гостя):
+  zkvm/Cargo.lock        sha256 3af7567e74b0caeebb0bbfa98fc8cecc0b26f3a41dfeca9654da29774db39aea
+  zkvm/guest/Cargo.lock  sha256 bc8a0dc1bd5e2451dbd876a3b77c839c45da873e306e3d77af5f49dede3790ae
+
+Инфраструктурные заметки:
+  - 06.12 19:57–20:10 у хоста отсутствовал внешний интернет (блокировка MAC на
+    Keenetic; решено сменой cloned-MAC координатором, статический адрес .115).
+    Сборка завершена полностью офлайн: кэш crates 387 крэтов переброшен с Windows
+    (cargo fetch + слияние в ~/.cargo/registry), CARGO_NET_OFFLINE=true.
+  - risc0-build трактует наличие env RISC0_SKIP_BUILD ЛЮБОЕ (в т.ч. =0) как skip →
+    пустой встроенный гость. Переменную не задавать вообще.
+  - Скомпилированный гость кладётся в
+    ~/.cache/vc-payment-proof/target/riscv-guest/vc-payment-proof/vc_pay_guest/
+    riscv32im-risc0-zkvm-elf/release/vc_pay_guest; methods.rs генерирует include_bytes
+    на соседний .bin (user-ELF + v1compat-ядро 32424 Б).
+
+Содержимое каталога prover-lan-check:
+  transfer_payment.bin (284 Б, d50afb17...), transfer_witness.bin (6569 Б, 47f9c0f9...),
+  transfer_receipt_lan.bin (223794 Б, bff1a9df...), image_id.txt (a67cfd95...),
+  Cargo.lock.zkvm.dec6, Cargo.lock.guest.dec6, MANIFEST.txt (этот файл).
