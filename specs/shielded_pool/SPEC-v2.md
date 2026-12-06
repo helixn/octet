@@ -102,4 +102,8 @@ duplicate non-zero output rejection, `scope` equals the expected pool scope,
 `anchor` is a canonical recent root (skipped for deposit, whose anchor must
 be zero), and `nullifier` is unspent (skipped for deposit, whose nullifier
 must be zero). Consensus additionally requires a verified ZK proof over this
-journal.
+journal. Deposits carry the journal in `pool_payment` and its canonical base64
+succinct receipt in `pool_receipt` at transaction level. Both fields are bound
+into the signed payload. Transfers and exits carry the same pair in the
+existing `proof_spend` input. Transactions outside the pool retain their
+existing encoding.

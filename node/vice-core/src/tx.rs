@@ -97,11 +97,12 @@ pub struct Transaction {
     /// txid so the taker's signature binds the maker shoulder too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offer: Option<crate::offers::OfferAttachment>,
-    /// Deposit journal (hex, 284 B, kind=2): a deposit has no receipt —
-    /// the predicate checks the two note openings against this statement,
-    /// the node checks transparent conservation (SPEC-v2 economics).
+    /// Public deposit journal (hex, 284 B, kind=2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pool_payment: Option<String>,
+    /// Succinct proof of the note openings and values in the deposit journal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool_receipt: Option<String>,
 }
 
 impl Transaction {
@@ -134,11 +135,14 @@ impl Transaction {
             Some(o) => (1u8, Some(&o.maker_part)),
             None => (0u8, None),
         };
-        match &self.pool_payment {
-            Some(pp) => serde_json::to_vec(&(
+        match (&self.pool_payment, &self.pool_receipt) {
+            (pp, Some(receipt)) => serde_json::to_vec(&(
+                &self.version, &shadow, &self.outputs, &offer_part, pp, receipt,
+            )).expect("serialize"),
+            (Some(pp), None) => serde_json::to_vec(&(
                 &self.version, &shadow, &self.outputs, &offer_part, pp,
             )).expect("serialize"),
-            None => serde_json::to_vec(&(&self.version, &shadow, &self.outputs,
+            (None, None) => serde_json::to_vec(&(&self.version, &shadow, &self.outputs,
                                          &offer_part)).expect("serialize"),
         }
     }
@@ -153,6 +157,27 @@ impl Transaction {
 
     pub fn is_coinbase(&self) -> bool {
         self.inputs.len() == 1 && self.inputs[0].prev_txid.starts_with("coinbase:")
+    }
+
+    pub fn has_pool_fields(&self) -> bool {
+        self.pool_payment.is_some() || self.pool_receipt.is_some()
+            || self.inputs.iter().any(|i| i.proof_spend.is_some())
+            || self.outputs.iter().any(|o| o.pool_out.is_some())
+    }
+
+    /// Called once per pool operation, after its public shape has been checked.
+    pub fn verify_pool_receipt(
+        &self, verify: impl FnOnce(&str, &str) -> Result<[u8; crate::pool::JOURNAL_LEN], String>,
+    ) -> Result<(), String> {
+        let (payment, receipt) = if let Some(payment) = &self.pool_payment {
+            let receipt = self.pool_receipt.as_ref().ok_or("deposit receipt missing")?;
+            (payment, receipt)
+        } else {
+            let ps = self.inputs.first().and_then(|i| i.proof_spend.as_ref())
+                .ok_or("pool spend proof missing")?;
+            (&ps.payment, &ps.receipt)
+        };
+        verify(payment, receipt).map(|_| ())
     }
 
     pub fn sign_inputs(&mut self, sk: &ml_dsa::SigningKey<ml_dsa::MlDsa65>,
@@ -278,11 +303,7 @@ impl Block {
     /// Does this block carry any tier-3 pool operation? (drives the pool
     /// root-window push and the /api/pool/stream records.)
     pub fn touches_pool(&self) -> bool {
-        self.txs.iter().skip(1).any(|tx| {
-            tx.pool_payment.is_some()
-                || tx.inputs.iter().any(|i| i.proof_spend.is_some())
-                || tx.outputs.iter().any(|o| o.pool_out.is_some())
-        })
+        self.txs.iter().any(Transaction::has_pool_fields)
     }
 }
 
@@ -387,6 +408,9 @@ pub fn validate_block(
     if !coinbase.is_coinbase() {
         return Err(ValidationError::CoinbaseMissing);
     }
+    if coinbase.has_pool_fields() {
+        return Err(ValidationError::Pool("coinbase cannot carry a pool operation".into()));
+    }
     // BIP-34 analog: coinbase commits to its own height (gate K2)
     if parse_coinbase_height(&coinbase.inputs[0].prev_txid) != Some(height) {
         return Err(ValidationError::CoinbaseHeightMismatch { expected: height });
@@ -481,10 +505,9 @@ pub fn validate_block(
         }
         let txid = tx.txid();
         let mut in_total = 0u64;
-        let mut pool_spend = false;
         for (in_idx, input) in tx.inputs.iter().enumerate() {
             // Tier 3 proof-bound pool spend: ownership is the ZK statement
-            if let Some(ps) = &input.proof_spend {
+            if input.proof_spend.is_some() {
                 if input.note_spend.is_some() {
                     return Err(ValidationError::Pool("proof spend cannot \
                                                       combine a note spend".into()));
@@ -493,11 +516,6 @@ pub fn validate_block(
                     return Err(ValidationError::Pool("bad proof-spend owner \
                                                       signature".into()));
                 }
-                // full verification: hex/base64/bincode layers + succinct
-                // receipt under the pinned image id, journal-bound
-                verify_payment(&ps.payment, &ps.receipt)
-                    .map_err(ValidationError::Pool)?;
-                pool_spend = true;
                 continue; // no transparent value; economics = the journal
             }
             // Tier 2 note spend: opening + merkle membership + nullifier
@@ -566,6 +584,7 @@ pub fn validate_block(
             if pool_txs > crate::pool::MAX_POOL_TXS_PER_BLOCK {
                 return Err(ValidationError::PoolTxLimit { count: pool_txs });
             }
+            tx.verify_pool_receipt(verify_payment).map_err(ValidationError::Pool)?;
             pool.apply(&plan).map_err(|e| match e {
                 crate::pool::PoolError::Budget { total } => {
                     ValidationError::PoolBudget { total }
@@ -579,7 +598,7 @@ pub fn validate_block(
         // from pool value); a deposit closes by the exact SPEC-v2 equation
         // enforced by check_pool_tx above
         let out_total: u64 = tx.outputs.iter().map(|o| o.amount).sum();
-        if !pool_spend && !is_pool_tx && out_total > in_total {
+        if !is_pool_tx && out_total > in_total {
             return Err(ValidationError::Overspend { in_total, out_total });
         }
         for (out_idx, out) in tx.outputs.iter().enumerate() {
@@ -656,6 +675,12 @@ mod tests {
         let mut tx3 = tx.clone();
         tx3.pool_payment = Some("02000000".repeat(71));
         assert_ne!(tx3.txid(), tx.txid(), "pool_payment must bind into the txid");
+        let journal_only_id = tx3.txid();
+        tx3.pool_receipt = Some("AQ==".into());
+        assert_ne!(tx3.txid(), journal_only_id);
+        let original = tx3.txid();
+        tx3.pool_receipt = Some("Ag==".into());
+        assert_ne!(original, tx3.txid(), "the payer signs the exact deposit receipt");
         let tx4: Transaction = serde_json::from_str(
             &serde_json::to_string(&tx2).unwrap(),
         ).expect("pool tx roundtrips");

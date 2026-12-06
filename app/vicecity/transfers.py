@@ -451,7 +451,7 @@ def _pool_context(url, wallet, genesis_id_hex):
     return scope, note_delivery.DeliveryWallet.from_runtime(wallet)
 
 
-def _pool_signed_transaction(url, wallet, inputs, outputs, pool_payment=None):
+def _pool_signed_transaction(url, wallet, inputs, outputs, *, deposit_proof=None):
     """Собирает транзакцию на ноде (txid считает нода) и подписывает входы.
 
     Прозрачные входы подписывает настоящий ключ владельца UTXO — это его
@@ -460,23 +460,37 @@ def _pool_signed_transaction(url, wallet, inputs, outputs, pool_payment=None):
     (ключевой nullifier + подпись скрытого владельца в witness), а узлу
     нужна только формальная проверка. Своим vk такой вход склеивал бы
     пополнения и траты одного кошелька — аудит Tier-3 это и показал."""
-    body = {"inputs": inputs, "outputs": outputs}
-    if pool_payment is not None:
-        body["pool_payment"] = pool_payment
-    built = http_json(url + "/api/tx_unsigned", body)
+    if deposit_proof is not None:
+        payment, receipt = deposit_proof
+        # Match the field order of Rust TxOut in Transaction::unsigned_payload.
+        # A deposit is signed locally, including its UTXOs and transparent change.
+        canonical_out = []
+        for output in outputs:
+            entry = {"commit": output["commit"], "amount": output["amount"], "note_commit": None}
+            if "pool_out" in output:
+                entry["pool_out"] = {key: output["pool_out"][key]
+                                     for key in ("commit", "envhash", "envelope")}
+            canonical_out.append(entry)
+        references = [[i["prev_txid"], i["out_index"], None] for i in inputs]
+        payload = [1, references, canonical_out, [0, None], payment, receipt]
+        txid = hashlib.blake2b(json.dumps(payload, separators=(",", ":")).encode("ascii"),
+                               digest_size=32).digest()
+        signature = list(ML_DSA_65.sign(wallet["sk"], txid))
+        signed = [dict(i, vk=list(wallet["vk"]), sig=signature) for i in inputs]
+        return txid.hex(), {"version": 1, "inputs": signed, "outputs": canonical_out,
+                            "pool_payment": payment, "pool_receipt": receipt}
+
+    built = http_json(url + "/api/tx_unsigned", {"inputs": inputs, "outputs": outputs})
     tx = json.loads(built["tx"])
     txid = bytes.fromhex(built["txid"])
-    plain_sig = ML_DSA_65.sign(wallet["sk"], txid)
     ephemeral_vk, ephemeral_sk = ML_DSA_65.key_derive(secrets.token_bytes(32))
     owner_sig = ML_DSA_65.sign(ephemeral_sk, hashlib.blake2b(
         POOL_OWNER_PREFIX + txid, digest_size=32).digest())
     for entry in tx["inputs"]:
-        if entry.get("proof_spend"):
-            entry["vk"] = list(ephemeral_vk)
-            entry["sig"] = list(owner_sig)
-        else:
-            entry["vk"] = list(wallet["vk"])
-            entry["sig"] = list(plain_sig)
+        if not entry.get("proof_spend"):
+            raise ValueError("Нода вернула неожиданный вход закрытой траты.")
+        entry["vk"] = list(ephemeral_vk)
+        entry["sig"] = list(owner_sig)
     return built["txid"], tx
 
 
@@ -620,19 +634,21 @@ def pool_deposit(url, wallet, genesis_id_hex, amount, fee, recipient_wallet=None
         raise ValueError(f"Доступно {total} VC, нужно {amount + fee} VC.")
     change = total - amount - fee
     parts = [amount, 0]
-    envelopes = [_pool_seal(recipient_delivery.delivery_pk, scope, index,
-                            owner, value, secrets.token_bytes(32))
-                 for index, value in enumerate(parts)]
+    notes = [(owner, value, secrets.token_bytes(32)) for value in parts]
+    envelopes = [_pool_seal(recipient_delivery.delivery_pk, scope, index, *note)
+                 for index, note in enumerate(notes)]
     journal = pool_model.build_payment_v2(
         pool_model.KIND_DEPOSIT, scope=scope,
         out0=envelopes[0][1], envhash0=note_delivery.envelope_hash(envelopes[0][0]),
         out1=envelopes[1][1], envhash1=note_delivery.envelope_hash(envelopes[1][0]),
         deposit_total=amount, fee=fee)
+    witness = pool_model.build_witness_deposit(*notes, recipient, journal)
+    receipt = pool_prove.prove(journal, witness)
     outputs = [_pool_out(commit, envelope) for envelope, commit in envelopes]
     if change > 0:
         outputs.append({"commit": self_commit, "amount": change})
     txid, tx = _pool_signed_transaction(url, wallet, inputs, outputs,
-                                        pool_payment=journal.hex())
+                                        deposit_proof=(journal.hex(), receipt))
     accepted = _pool_broadcast(url, tx)
     return accepted, {"txid": txid, "payment": journal.hex(),
                       "deposit_total": amount, "fee": fee,

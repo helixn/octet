@@ -737,7 +737,7 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
                 elif sending_closed:
                     # Tier-3: трата внутри пула; нехватка пула закрывается
                     # прозрачным пополнением самому себе (журнал kind=2, fee 0).
-                    if not transfers.pool_prove.AVAILABLE:
+                    if not transfers.pool_prove.available():
                         raise ValueError(transfers.pool_prove.UNAVAILABLE)
                     genesis = transfers.pool_genesis_id(url)
                     topped_up = max(0, amount - transfers.pool_spendable(wallet)["total"])

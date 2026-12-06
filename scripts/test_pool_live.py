@@ -16,14 +16,14 @@ Run C: stream-replay consistency — PoolTreeLocal rebuilt from the stream
 matches GET /api/pool/info root after both runs (full reorg coverage lives
 in node/vice-node/tests/reorg.rs; a Python single-node reorg duplicates it).
 
-The proof layer is the M0-b spike gap: the node runs with
---dev-pool-no-verify (receipt bytes are ignored there entirely — see
-NodeState::pool_verify), and this test injects a dummy receipt "AAAA" in
-place of pool_prove.prove until the real generator lands. Wallet files are
-patched into a temp directory — the user's wallet is not touched. Run from
-the repo root:
-    python scripts/test_pool_live.py
+The default run checks wallet witnesses with the reference relation and uses
+a dummy receipt on an isolated dev node. With --real-proofs the wallet uses
+its configured local prover and the node verifies each receipt. Both modes
+use synthetic wallets in temporary directories.
+    python scripts/test_pool_live.py --real-proofs
 """
+import argparse
+import os
 import re
 import shutil
 import subprocess
@@ -42,29 +42,26 @@ _tmp = Path(tempfile.mkdtemp(prefix="vc_pool_"))
 import note_delivery  # noqa: E402
 import pool_model  # noqa: E402
 import pool_prove  # noqa: E402
+from specs.shielded_pool import payment_model as pm  # noqa: E402
 import transfers  # noqa: E402
 from dilithium_py.ml_dsa import ML_DSA_65  # noqa: E402
 from gpu_miner import MINER_EXE, http_json  # noqa: E402
 
-VICD = ROOT / "node" / "target" / "release" / "vicd.exe"
+VICD = Path(os.environ.get("VC_TEST_VICD", ROOT / "node" / "target" / "release" / "vicd.exe"))
 
 # --- M2b proof injection -------------------------------------------------------
 # Under --dev-pool-no-verify the node decodes ONLY the 284-byte journal and
 # never touches the receipt bytes, so "AAAA" (canonical base64, 3 zero bytes)
 # rides along untouched. The wrapper keeps the real call contract visible:
-# a 284-byte spend journal and a 6569-byte spend witness.
+# the v2 relation for all three operations, including deposit conservation.
 PROVED = []
 
 
 def fake_prove(payment: bytes, witness: bytes) -> str:
-    assert len(payment) == 284 and payment[0] == 2 and payment[1] in (0, 1)
-    assert len(witness) == 6569
+    assert len(payment) == 284 and payment[0] == 2 and payment[1] in (0, 1, 2)
+    pm.check_wallet_witness_v2(payment, witness)
     PROVED.append(payment.hex())
     return "AAAA"
-
-
-pool_prove.AVAILABLE = True
-pool_prove.prove = fake_prove
 
 # --- client call recorder (privacy assertions) --------------------------------
 CALLS = []
@@ -131,12 +128,12 @@ def pool_total(url):
     return http_json(url + "/api/pool/info", timeout=4)["total"]
 
 
-def start_stack(port, alice_commit):
+def start_stack(port, alice_commit, real_proofs):
     """vicd --dev-pool-no-verify + GPU miner into a fresh datadir; returns procs."""
     datadir = _tmp / f"chain{port}"
     node = subprocess.Popen(
         [str(VICD), "--datadir", str(datadir), "--rpc-port", str(port),
-         "--p2p-port", str(port + 1), "--dev-pool-no-verify"],
+         "--p2p-port", str(port + 1)] + ([] if real_proofs else ["--dev-pool-no-verify"]),
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     assert wait_until(
         lambda: http_json(f"http://127.0.0.1:{port}/api/info", timeout=3)["height"] is not None,
@@ -177,14 +174,14 @@ def journal_field(payment_hex, start, end):
 
 # --- Run A: the exact review numbers, fee 1 -------------------------------------
 
-def run_a():
+def run_a(real_proofs):
     alice, bob, carol = runtime_wallet(1), runtime_wallet(2), runtime_wallet(3)
     url = "http://127.0.0.1:9420"
     node = miner = None
     try:
         use_wallet_home("aliceA")
         assert commit_of(alice)
-        node, miner = start_stack(9420, commit_of(alice))
+        node, miner = start_stack(9420, commit_of(alice), real_proofs)
         assert wait_until(lambda: sum(u["amount"] for u in http_json(
             url + "/api/utxos?commit=" + commit_of(alice))["utxos"]) >= 20), \
             "no mined funds for Alice"
@@ -195,6 +192,7 @@ def run_a():
         # 1) deposit 13 with fee 1 → journal deposit_total 12, pool +12, leaves 2
         accepted, dep = transfers.pool_deposit(url, alice, genesis, 12, 1)
         assert accepted
+        assert real_proofs or dep["payment"] == PROVED[-1], "deposit proof missing"
         pay = bytes.fromhex(dep["payment"])
         assert pay[0] == 2 and pay[1] == 2
         assert journal_field(dep["payment"], 268, 276) == 12, "deposit_total must be 12"
@@ -210,7 +208,8 @@ def run_a():
         # 2) alice → bob 10 (change 2), fee 0 — spends the single 12 note
         bob_address = vcp1_of(bob, scope)
         accepted, sinfo = transfers.pool_send(url, alice, genesis, bob_address, 10, 0)
-        assert accepted and PROVED, "proof call missing"
+        assert accepted
+        assert real_proofs or sinfo["nullifier"] == bytes.fromhex(PROVED[-1])[68:100].hex()
         assert mined(url)
         assert pool_total(url) == 12, "transfer fee 0 must not move the budget"
 
@@ -270,13 +269,13 @@ def run_a():
 
 # --- Run B: fee 0, fresh chain, deposit → transfer → full exit -------------------
 
-def run_b():
+def run_b(real_proofs):
     alice, bob = runtime_wallet(4), runtime_wallet(5)
     url = "http://127.0.0.1:9430"
     node = miner = None
     try:
         use_wallet_home("aliceB")
-        node, miner = start_stack(9430, commit_of(alice))
+        node, miner = start_stack(9430, commit_of(alice), real_proofs)
         assert wait_until(lambda: sum(u["amount"] for u in http_json(
             url + "/api/utxos?commit=" + commit_of(alice))["utxos"]) >= 5), \
             "no mined funds for Alice (run B)"
@@ -305,14 +304,21 @@ def run_b():
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Test shielded deposits, transfers and exits on a local node.")
+    parser.add_argument("--real-proofs", action="store_true", help="require a local prover and verify receipts in vicd")
+    real_proofs = parser.parse_args().real_proofs
+    if real_proofs and not pool_prove.available():
+        parser.error(pool_prove.UNAVAILABLE)
+    if not real_proofs:
+        pool_prove.prove = fake_prove
     assert VICD.is_file() and MINER_EXE.is_file(), "build vicd + cuda miner first"
     try:
-        run_a()
-        run_b()
+        run_a(real_proofs)
+        run_b(real_proofs)
         print("RUN C: PASS (stream replay == pool root on both chains; "
               "block reorg coverage lives in vice-node/tests/reorg.rs)")
-        print(f"POOL LIVE: PASS ({len(PROVED)} spend proofs routed through "
-              "the dev no-verify dry-run)")
+        print("POOL LIVE: PASS (strict STARK verification)" if real_proofs
+              else f"POOL LIVE: PASS (dev dry-run, {len(PROVED)} synthetic receipts)")
     finally:
         shutil.rmtree(_tmp, ignore_errors=True)
 

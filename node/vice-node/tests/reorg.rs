@@ -4,7 +4,7 @@
 //! REBUILT by replay: orphaned nullifiers become spendable again, budget,
 //! tree and the root window roll back to the B-only history, and the freed
 //! nullifier can be spent once more. Receipt verification is bypassed via
-//! the dry-run switch (zero placeholder image id — see vice_core::proof).
+//! the explicit testnet dry-run switch.
 use vice_core::addr::{blake2b_256, commit_of_vk, keygen, vk_bytes, KeyPair};
 use vice_core::pool::{encode_journal, envelope_digest, ENVELOPE_LEN,
                       KIND_DEPOSIT, KIND_EXIT};
@@ -61,6 +61,7 @@ fn deposit_tx(prev: &str, out0: &[u8; 32], env: &[u8], amount: u64,
         outputs: vec![pool_out_out(out0, env)],
         offer: None,
         pool_payment: Some(hex::encode(journal)),
+        pool_receipt: Some(String::new()),
     };
     tx.sign_inputs(&payer.sk, &vk_bytes(&payer.vk));
     tx
@@ -91,6 +92,7 @@ fn exit_tx(anchor: &[u8; 32], nf: &[u8; 32], out0: &[u8; 32], env: &[u8],
                       transparent_out(hex::encode(dest), amount)],
         offer: None,
         pool_payment: None,
+        pool_receipt: None,
     };
     tx.sign_inputs(&owner.sk, &vk_bytes(&owner.vk));
     tx
@@ -177,6 +179,7 @@ fn build_fork(st: &mut NodeState, miner_commit: &str, prev_id: &str,
             vice_core::params::subsidy_at(&TESTNET, height))],
         offer: None,
         pool_payment: None,
+        pool_receipt: None,
     };
     header.height = height;
     header.prev_hash = prev_id.to_string();
@@ -208,13 +211,12 @@ fn build_fork(st: &mut NodeState, miner_commit: &str, prev_id: &str,
 
 #[test]
 fn orphaned_pool_ops_rollback_when_a_heavier_fork_wins() {
-    let dir = std::env::temp_dir().join("vice_pool_reorg");
+    let dir = std::env::temp_dir().join(format!("vice_pool_reorg_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let miner = keygen();
     let miner_commit = commit_hex(&miner);
-    let mut st = NodeState::new(TESTNET, dir.clone(), miner_commit.clone(),
-                                vec![]);
-    st.set_pool_no_verify(true); // zero placeholder image id (M1)
+    let mut st = NodeState::open(TESTNET, dir.clone(), miner_commit.clone(), vec![], true)
+        .expect("open dry-run node");
 
     // ---- shared prefix: block 1 pays the first subsidy -------------------
     mine_empty(&mut st, &miner_commit);
@@ -277,6 +279,17 @@ fn orphaned_pool_ops_rollback_when_a_heavier_fork_wins() {
     assert_eq!(st.height(), 2);
     assert!(st.pool_nullifier_spent(&hex::encode(nf_a)), "canon untouched");
 
+    // An invalid second block must leave both the tip and its on-disk history intact.
+    let archive = dir.join("chain.jsonl");
+    let before = std::fs::read(&archive).unwrap();
+    let previous_state = st.rpc("GET", "/api/pool/info", "");
+    let mut invalid = b3.clone();
+    invalid.header.merkle_root = "00".repeat(32);
+    let (code, _) = st.rpc("POST", "/api/block", &serde_json::to_string(&invalid).unwrap());
+    assert_eq!(code, 400);
+    assert_eq!(st.rpc("GET", "/api/pool/info", ""), previous_state);
+    assert_eq!(std::fs::read(archive).unwrap(), before);
+
     // ---- B3 makes B heavier: consider_reorg resolves the orphan chain ----
     let (code, body) = st.rpc("POST", "/api/block",
                               &serde_json::to_string(&b3).expect("json"));
@@ -319,11 +332,50 @@ fn orphaned_pool_ops_rollback_when_a_heavier_fork_wins() {
         serde_json::from_str(&body).expect("json")
     };
     drop(st);
-    let st2 = NodeState::new(TESTNET, dir, miner_commit, vec![]);
+    let chain_path = dir.join("chain.jsonl");
+    let saved = std::fs::read(&chain_path).unwrap();
+    let error = NodeState::open(TESTNET, dir.clone(), miner_commit.clone(), vec![], false)
+        .err().expect("strict replay must reject a synthetic pool proof");
+    assert!(error.contains("saved pool block 3 rejected"), "{error}");
+    assert_eq!(std::fs::read(chain_path).unwrap(), saved);
+    let st2 = NodeState::open(TESTNET, dir, miner_commit, vec![], true).unwrap();
     assert_eq!(st2.height(), 4, "chain file was rewritten on reorg");
     assert_eq!(st2.pool_total(), (subsidy - 7) as i128);
     assert!(st2.pool_nullifier_spent(&hex::encode(nf_a)));
     assert!(st2.pool_nullifier_spent(&hex::encode(nf_b)));
     assert_eq!(st2.pool_root_hex(), info["root"].as_str().expect("root"),
                "info matches replayed root");
+}
+
+#[test]
+fn strict_node_requires_a_deposit_receipt_in_mempool_and_blocks() {
+    let dir = std::env::temp_dir().join(format!("vice_deposit_receipt_{}", std::process::id()));
+    let miner = keygen();
+    let commit = commit_hex(&miner);
+    let mut node = NodeState::new(TESTNET, dir, commit.clone(), vec![]);
+    mine_empty(&mut node, &commit);
+    let mut deposit = deposit_tx(&node.coinbase_txid(1), &blake2b_256(b"deposit"),
+                                 &env_bytes(7), TESTNET.subsidy, &miner,
+                                 &w32(&node.pool_scope_hex()));
+    deposit.pool_receipt = Some("AAAA".into());
+    deposit.sign_inputs(&miner.sk, &vk_bytes(&miner.vk));
+    let (code, body) = node.rpc("POST", "/api/tx_unsigned",
+                                &serde_json::to_string(&deposit).unwrap());
+    assert_eq!(code, 200);
+    let reply: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let unsigned: Transaction = serde_json::from_str(reply["tx"].as_str().unwrap()).unwrap();
+    assert_eq!(unsigned.pool_receipt, deposit.pool_receipt);
+    assert_eq!(reply["txid"], deposit.txid_hex());
+
+    for receipt in [deposit.pool_receipt.clone(), None] {
+        deposit.pool_receipt = receipt;
+        deposit.sign_inputs(&miner.sk, &vk_bytes(&miner.vk));
+        let error = node.accept_tx(deposit.clone()).unwrap_err();
+        assert!(error.contains("receipt"), "{error}");
+        let block = build_block(&mut node, &commit, vec![deposit.clone()]);
+        let error = node.accept_block(block).unwrap_err();
+        assert!(error.contains("receipt"), "{error}");
+        assert_eq!(node.height(), 1);
+        assert_eq!(node.pool_total(), 0);
+    }
 }

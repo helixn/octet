@@ -90,6 +90,7 @@ fn e2e_chain_mine_tx_sync() {
         }],
         offer: None,
         pool_payment: None,
+        pool_receipt: None,
     };
     tx.sign_inputs(&payer_kp.sk, &vk_of(&payer_kp));
     let txid = node1.lock().unwrap().accept_tx(tx).expect("mempool");
@@ -136,6 +137,7 @@ fn e2e_chain_mine_tx_sync() {
         }],
         offer: None,
         pool_payment: None,
+        pool_receipt: None,
     };
     tx_note.sign_inputs(&recv_kp.sk, &vk_of(&recv_kp));
     node1.lock().unwrap().accept_tx(tx_note).expect("note funding tx");
@@ -170,6 +172,7 @@ fn e2e_chain_mine_tx_sync() {
         }],
         offer: None,
         pool_payment: None,
+        pool_receipt: None,
     };
     tx_spend.sign_inputs(&recv_kp2.sk, &vk_of(&recv_kp2));
     node1.lock().unwrap().accept_tx(tx_spend).expect("note spend tx");
@@ -203,6 +206,7 @@ fn e2e_chain_mine_tx_sync() {
         }],
         offer: None,
         pool_payment: None,
+        pool_receipt: None,
     };
     tx_double.sign_inputs(&recv_kp2.sk, &vk_of(&recv_kp2));
     assert!(node1.lock().unwrap().accept_tx(tx_double).is_err(),

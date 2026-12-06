@@ -24,6 +24,7 @@ Wallet files are patched into a temp directory — the user's wallet is not
 touched. Run from the repo root:
     python scripts/test_tier3_privacy_audit.py
 """
+import os
 import hashlib
 import json
 import re
@@ -50,7 +51,7 @@ from specs.shielded_pool import payment_model as pm  # noqa: E402
 from dilithium_py.ml_dsa import ML_DSA_65  # noqa: E402
 from gpu_miner import MINER_EXE, http_json  # noqa: E402
 
-VICD = ROOT / "node" / "target" / "release" / "vicd.exe"
+VICD = Path(os.environ.get("VC_TEST_VICD", ROOT / "node" / "target" / "release" / "vicd.exe"))
 PORT_T3, PORT_T2 = 9422, 9424
 T2_SCOPE = nd.EXPERIMENTAL_SCOPE  # Tier-2 chain only
 
@@ -62,13 +63,12 @@ PROVED = []
 
 
 def fake_prove(payment: bytes, witness: bytes) -> str:
-    assert len(payment) == 284 and payment[0] == 2 and payment[1] in (0, 1)
-    assert len(witness) == 6569
+    assert len(payment) == 284 and payment[0] == 2 and payment[1] in (0, 1, 2)
+    pm.check_wallet_witness_v2(payment, witness)
     PROVED.append(payment.hex())
     return "AAAA"
 
 
-pool_prove.AVAILABLE = True
 pool_prove.prove = fake_prove
 
 # --- wallet read-traffic recorder (the GET-recorder idea of test_pool_live) ----
@@ -566,7 +566,7 @@ def audit_tier3(state):
 
     pool_txs = list(corpus_pool_txs())
     info("corpus", f"blocks 0..{corpus['height']} + full pool-stream replay + "
-         f"/api/info; pool txs: {len(pool_txs)}; {len(PROVED)} spend proofs "
+         f"/api/info; pool txs: {len(pool_txs)}; {len(PROVED)} pool proofs "
          "injected under --dev-pool-no-verify (proof soundness is "
          "pool_flow.rs / SPEC-v2 territory)")
 

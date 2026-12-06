@@ -1,7 +1,5 @@
-//! M1 Tier-3 pool flow gates: every consensus rule around (but NOT
-//! including) risc0 receipt verification, which is replaced by an
-//! `validate_block` hook / the node's dry-run switch — the guest image id
-//! is still a zero placeholder (vice_core::proof::VC_POOL_GUEST_ID).
+//! Tier-3 pool rules exercised with a receipt-verification hook. The real
+//! succinct verifier is covered separately in pool_receipt.rs.
 //!
 //! Cheap-layer rules run through `check_pool_tx` (the single source of
 //! truth shared by mempool, template and blocks); block-level rules
@@ -98,6 +96,7 @@ fn deposit_tx(journal_hex: &str, out0: &[u8; 32], env: &[u8],
         outputs,
         offer: None,
         pool_payment: Some(journal_hex.to_string()),
+        pool_receipt: Some(String::new()),
     };
     tx.sign_inputs(&owner.sk, &vk_bytes(&owner.vk));
     let mut utxo = UtxoSet::new();
@@ -126,6 +125,7 @@ fn proof_tx(journal: &[u8; 284], outs: Vec<TxOut>, owner: &KeyPair) -> Transacti
         outputs: outs,
         offer: None,
         pool_payment: None,
+        pool_receipt: None,
     };
     tx.sign_inputs(&owner.sk, &vk_bytes(&owner.vk));
     tx
@@ -192,6 +192,7 @@ fn journal_layer_rejects_bad_payments() {
         version: 1, inputs: Vec::new(),
         outputs: vec![transparent("cc".repeat(32), 0)],
         offer: None, pool_payment: Some("00".repeat(232)),
+        pool_receipt: Some(String::new()),
     };
     assert!(check_pool_tx(&tx_short, &pool, &HashSet::new(), 0)
             .expect_err("len 232 rejected").contains("284"));
@@ -203,6 +204,7 @@ fn journal_layer_rejects_bad_payments() {
         version: 1, inputs: Vec::new(),
         outputs: vec![transparent("cc".repeat(32), 0)],
         offer: None, pool_payment: Some(hex::encode(j_kind0)),
+        pool_receipt: Some(String::new()),
     };
     assert!(check_pool_tx(&tx, &pool, &HashSet::new(), 0).is_err(),
             "kind mismatch vs tx shape rejected");
@@ -409,6 +411,7 @@ fn coinbase(height: u64) -> Transaction {
                                   vice_core::params::subsidy_at(&TESTNET, height))],
         offer: None,
         pool_payment: None,
+        pool_receipt: None,
     }
 }
 
@@ -497,7 +500,18 @@ fn block_accepts_deposit_and_credits_pool_only() {
     assert_eq!(next.get(&change_key).expect("change").1, 9);
     // …the pool output does NOT (pool value lives in the pool)
     assert!(!next.contains_key(&(hex::encode(tx.txid()), 0u32)));
-    assert!(!flag.load(Ordering::SeqCst), "a deposit needs no receipt check");
+    assert!(flag.load(Ordering::SeqCst), "deposits must verify their receipts");
+    let mut missing = tx.clone();
+    missing.pool_receipt = None;
+    assert_ne!(tx.txid(), missing.txid());
+    assert!(missing.verify_pool_receipt(|_, _| unreachable!())
+        .unwrap_err().contains("missing"));
+    let reject = |_: &str, _: &str| Err("deposit proof rejected".to_string());
+    let error = validate_block(&block, &TESTNET, &tip(), &utxo,
+                               &vice_core::notes::NoteMerkleTree::new(),
+                               &HashSet::new(), &fresh_pool(), &reject, &cache, &seed_epoch)
+        .unwrap_err();
+    assert!(matches!(error, ValidationError::Pool(ref e) if e.contains("deposit proof rejected")));
 }
 
 #[test]
@@ -646,6 +660,7 @@ fn nullifier_threads_through_a_block_and_legacy_txs_are_untouched() {
         outputs: vec![transparent(hex::encode(blake2b_256(b"someone")), 7)],
         offer: None,
         pool_payment: None,
+        pool_receipt: None,
     };
     legacy.sign_inputs(&payer.sk, &vk_bytes(&payer.vk));
     let block = seal(with_coinbase(legacy), 1, &cache, &seed_epoch);

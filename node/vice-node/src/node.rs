@@ -49,13 +49,7 @@ pub struct NodeState {
     /// Rebuilt ONLY from the canonical chain (apply_unchecked replay) —
     /// never persisted separately, so a reorg can never desync it.
     pool: vice_core::pool::PoolState,
-    /// M1 dry-run switch: skip risc0 receipt verification (the guest image
-    /// id is still a zero placeholder — see vice_core::proof::VC_POOL_GUEST_ID,
-    /// and risc0-zkvm does not build on this target). Default false; set only
-    /// by tests and local tooling via `set_pool_no_verify` — there is NO
-    /// RPC/p2p path that can flip it. (Not #[cfg(test)]: integration tests in
-    /// tests/ link the lib without cfg(test), and the M1 reorg/flow coverage
-    /// needs the bypass around the zero image id.)
+    /// Explicit testnet dry-run mode, fixed before replay of the chain.
     pool_no_verify: bool,
     datadir: PathBuf,
     cache: Vec<Vec<u8>>,
@@ -77,7 +71,12 @@ pub struct NodeState {
 impl NodeState {
     pub fn new(params: Params, datadir: PathBuf, miner_commit: String,
            peers: Vec<String>) -> Self {
-        std::fs::create_dir_all(&datadir).expect("datadir");
+        Self::open(params, datadir, miner_commit, peers, false).expect("open node")
+    }
+
+    pub fn open(params: Params, datadir: PathBuf, miner_commit: String,
+                peers: Vec<String>, pool_no_verify: bool) -> Result<Self, String> {
+        std::fs::create_dir_all(&datadir).map_err(|e| format!("node data directory: {e}"))?;
         let seed_epoch =
             vice_core::epoch_seed(0, &[0x11u8; 32]);
         let cache =
@@ -88,7 +87,7 @@ impl NodeState {
             note_tree: vice_core::notes::NoteMerkleTree::new(),
             spent_nullifiers: std::collections::HashSet::new(),
             pool: vice_core::pool::PoolState::new(&[0u8; 32]),
-            pool_no_verify: false,
+            pool_no_verify,
             datadir,
             cache,
             seed_epoch,
@@ -103,9 +102,9 @@ impl NodeState {
         };
         // load_or_genesis seeds the pool scope from the genesis block id
         // before the first replay step
-        st.load_or_genesis();
+        st.load_or_genesis()?;
         st.load_shielded_journal();
-        st
+        Ok(st)
     }
 
     fn chain_path(&self) -> PathBuf {
@@ -116,28 +115,37 @@ impl NodeState {
         self.datadir.join("shielded_parcels.bin")
     }
 
-    fn load_or_genesis(&mut self) {
+    fn load_or_genesis(&mut self) -> Result<(), String> {
         if self.chain_path().exists() {
             let raw = std::fs::read_to_string(self.chain_path())
-                .expect("read chain");
-            let mut first = true;
-            for line in raw.lines() {
-                let block: Block =
-                    serde_json::from_str(line).expect("chain line");
-                if first {
+                .map_err(|e| format!("read chain: {e}"))?;
+            for (index, line) in raw.lines().enumerate() {
+                let block: Block = serde_json::from_str(line)
+                    .map_err(|e| format!("read chain line {}: {e}", index + 1))?;
+                if index == 0 {
+                    if block.touches_pool() {
+                        return Err("the genesis block cannot carry a pool operation".into());
+                    }
                     // pool scope binds to the genesis block id (SPEC-v2)
                     self.pool =
                         vice_core::pool::PoolState::new(&block.block_id());
-                    first = false;
                 }
-                self.apply_unchecked(&block);
+                if block.touches_pool() && !self.pool_no_verify {
+                    self.validate_and_apply(&block)
+                        .map_err(|e| format!("saved pool block {} rejected: {e}", block.header.height))?;
+                } else {
+                    self.apply_unchecked(&block);
+                }
+            }
+            if self.blocks.is_empty() {
+                return Err("the saved chain is empty".into());
             }
             println!(
                 "chain loaded: {} blocks, tip {}",
                 self.blocks.len(),
                 self.tip_hash()
             );
-            return;
+            return Ok(());
         }
         // Pinned genesis (gate K4): identical on every node — fixed
         // timestamp, unspendable coinbase commit (no vk maps to all-zero
@@ -161,6 +169,7 @@ impl NodeState {
             }],
             offer: None,
             pool_payment: None,
+            pool_receipt: None,
         };
         let txids: Vec<[u8; 32]> = vec![coinbase.txid()];
         let header = BlockHeader {
@@ -184,6 +193,7 @@ impl NodeState {
             "genesis created: height 0, tip {}",
             self.tip_hash()
         );
+        Ok(())
     }
 
     /// Tier 2 note updates: commits → tree, consumed nullifiers → pool.
@@ -411,13 +421,11 @@ impl NodeState {
             &tx, &self.pool, &self.pending_pool_nullifiers(), in_total)?;
         let pool_tx = pool_check.is_some();
         if let Some(plan) = pool_check {
-            if let Some(ps) = &tx.inputs.first().and_then(|i| i.proof_spend.as_ref()) {
-                if vice_core::tx::verify_proof_spend_signature(&tx, &tx.inputs[0]) {
-                    self.pool_verify(&ps.payment, &ps.receipt)?;
-                } else {
-                    return Err("bad proof-spend owner signature".into());
-                }
+            if tx.inputs.first().is_some_and(|i| i.proof_spend.is_some()
+                && !vice_core::tx::verify_proof_spend_signature(&tx, i)) {
+                return Err("bad proof-spend owner signature".into());
             }
+            tx.verify_pool_receipt(|payment, receipt| self.pool_verify(payment, receipt))?;
             // budget projection against the mempool: pending pool txs are
             // applied to a scratch copy first (nullifier/anchor conflicts
             // are covered by the pending set + the generic guard below)
@@ -486,14 +494,6 @@ impl NodeState {
         out
     }
 
-    /// TEST/local-tooling switch (see the field docs): lets flow and reorg
-    /// tests exercise every consensus rule AROUND the proof layer while the
-    /// guest image id is still a zero placeholder (M1). NEVER exposed over
-    /// RPC or p2p.
-    pub fn set_pool_no_verify(&mut self, yes: bool) {
-        self.pool_no_verify = yes;
-    }
-
     /// Receipt verification entry point: real verification unless the
     /// dry-run switch is on (then the journal layer only).
     fn pool_verify(&self, payment_hex: &str, receipt_b64: &str)
@@ -529,6 +529,7 @@ impl NodeState {
             }],
             offer: None,
             pool_payment: None,
+            pool_receipt: None,
         }];
         // greedy mempool packing under the block budget (skip oversize)
         let mut packed_bytes = serde_json::to_vec(&txs[0]).map(|v| v.len())
@@ -686,6 +687,15 @@ impl NodeState {
 
     /// 2b: validate + accept a block (chain append, broadcast by caller).
     pub fn accept_block(&mut self, block: Block) -> Result<String, String> {
+        self.validate_and_apply(&block)?;
+        self.persist(&block);
+        for tx in &block.txs {
+            self.mempool.remove(&tx.txid_hex());
+        }
+        Ok(block.block_id_hex())
+    }
+
+    fn validate_and_apply(&mut self, block: &Block) -> Result<(), String> {
         let height = self.blocks.len() as u64;
         let tip = self.blocks.last().expect("tip");
         let tip_target: [u8; 32] = hex::decode(&tip.header.target)
@@ -698,8 +708,8 @@ impl NodeState {
             -> Result<[u8; 284], String> {
             self.pool_verify(payment_hex, receipt_b64)
         };
-        let next_utxo = validate_block(
-            &block,
+        validate_block(
+            block,
             &self.params,
             &vice_core::tx::TipContext {
                 height,
@@ -723,14 +733,8 @@ impl NodeState {
         // validate_block produced a fully-checked UTXO projection; the
         // canonical apply below recomputes the same state — apply_unchecked
         // is the ONE replay path for utxo, notes, nullifiers AND the pool
-        let _ = next_utxo;
-        for tx in &block.txs {
-            let txid_hex = hex::encode(tx.txid());
-            self.mempool.remove(&txid_hex);
-        }
-        self.apply_unchecked(&block);
-        self.persist(&block);
-        Ok(self.blocks.last().expect("tip").block_id_hex())
+        self.apply_unchecked(block);
+        Ok(())
     }
 
     /// Fork choice (M1): a block whose parent is a known block may extend
@@ -793,22 +797,24 @@ impl NodeState {
         let saved = self.blocks.clone();
         let prefix = self.blocks[..fork_point].to_vec();
         self.rebuild_state(&prefix);
-        let mut last = String::new();
         for b in &chain {
-            match self.accept_block(b.clone()) {
-                Ok(id) => last = id,
-                Err(e) => {
-                    self.rebuild_state(&saved); // restore the old canon
-                    self.store_orphans(&chain);
-                    return Err(format!("reorg candidate rejected: {e}"));
-                }
+            if let Err(e) = self.validate_and_apply(b) {
+                self.rebuild_state(&saved);
+                self.store_orphans(&chain);
+                return Err(format!("reorg candidate rejected: {e}"));
             }
         }
+        if let Err(e) = self.rewrite_chain_file() {
+            self.rebuild_state(&saved);
+            return Err(e);
+        }
         for b in &chain {
+            for tx in &b.txs {
+                self.mempool.remove(&tx.txid_hex());
+            }
             self.orphans.remove(&b.block_id_hex()); // adopted
         }
-        self.rewrite_chain_file()?; // disk follows the new canon
-        Ok(last)
+        Ok(self.tip_hash())
     }
 
     /// Park fork candidates by block id so an out-of-order or heavier-later
@@ -837,14 +843,24 @@ impl NodeState {
 
     /// Rewrite chain.jsonl to the in-memory canon after a reorg.
     fn rewrite_chain_file(&self) -> Result<(), String> {
-        use std::io::Write as IoWrite;
-        let mut f = std::fs::File::create(self.chain_path())
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let path = self.chain_path();
+        let temp = path.with_extension(format!("reorg-{}-{suffix}.tmp", std::process::id()));
+        let mut f = std::fs::File::create_new(&temp)
             .map_err(|e| format!("chain rewrite: {e}"))?;
-        for block in &self.blocks {
-            writeln!(f, "{}", serde_json::to_string(block).expect("serialize"))
-                .map_err(|e| format!("chain rewrite: {e}"))?;
+        let write = (|| -> std::io::Result<()> {
+            for block in &self.blocks {
+                serde_json::to_writer(&mut f, block)?;
+                f.write_all(b"\n")?;
+            }
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&temp, &path)
+        })();
+        if write.is_err() {
+            let _ = std::fs::remove_file(&temp);
         }
-        Ok(())
+        write.map_err(|e| format!("chain rewrite: {e}"))
     }
 
     /// Per-block PoW weight, dependency-free and deterministic: work ∝
@@ -1413,6 +1429,7 @@ fn route(method: &str, url: &str, body: &str, st: &mut NodeState)
                         pool_payment: v.get("pool_payment").and_then(|p| {
                             p.as_str().map(str::to_string)
                         }),
+                        pool_receipt: v.get("pool_receipt").and_then(|r| r.as_str()).map(str::to_string),
                     };
                     if tx.outputs.is_empty() {
                         return (400, "{\"error\":\"empty outputs\"}".into());

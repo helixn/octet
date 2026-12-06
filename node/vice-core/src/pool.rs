@@ -487,6 +487,9 @@ pub fn check_pool_tx(tx: &Transaction, pool: &PoolState,
                      -> Result<Option<PoolPlan>, String> {
     let n_proof = tx.inputs.iter().filter(|i| i.proof_spend.is_some()).count();
     let has_payment = tx.pool_payment.is_some();
+    if tx.pool_receipt.is_some() && !has_payment {
+        return Err("a deposit receipt requires its deposit journal".into());
+    }
     let has_pool_out = tx.outputs.iter().any(|o| o.pool_out.is_some());
     if n_proof == 0 && !has_payment && !has_pool_out {
         return Ok(None);

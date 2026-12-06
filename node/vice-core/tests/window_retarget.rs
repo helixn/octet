@@ -33,6 +33,7 @@ fn window_block(height: u64, tip_target: [u8; 32], window_start_ts: u64,
             pool_out: None,
         }],
         pool_payment: None,
+        pool_receipt: None,
         offer: None,
     };
     let seed_block = block_seed(tip_solution, height);

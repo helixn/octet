@@ -102,6 +102,7 @@ fn build_completion_ext(pay_ask: bool)
             o
         },
         pool_payment: None,
+        pool_receipt: None,
         offer: Some(OfferAttachment {
             maker_part: part_bytes.clone(),
             maker_sig: maker_sig.clone(),
