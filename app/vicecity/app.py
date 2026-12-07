@@ -613,8 +613,24 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
     # ------------------------ send ---------------------------------------------
     send_card = card(wf)
     send_card.pack(fill="x", padx=8, pady=6)
-    ctk.CTkLabel(send_card, text="Перевод VC", text_color=TEXT,
-                 font=("Segoe UI Semibold", 17)).pack(anchor="w", padx=20, pady=(12, 0))
+    from market_view import MarketWindow
+    market_window = None
+
+    def open_market():
+        nonlocal market_window
+        if market_window is None or not market_window.winfo_exists():
+            market_window = MarketWindow(root, T)
+        market_window.deiconify()
+        market_window.lift()
+        market_window.focus_set()
+
+    send_header = ctk.CTkFrame(send_card, fg_color="transparent")
+    send_header.pack(fill="x", padx=20, pady=(12, 0))
+    ctk.CTkLabel(send_header, text="Перевод VC", text_color=TEXT,
+                 font=("Segoe UI Semibold", 17)).pack(side="left")
+    ctk.CTkButton(send_header, text="Обмен  ↗", command=open_market,
+                  width=106, height=30, fg_color=PANEL2, hover_color=BORDER,
+                  text_color=CYAN, border_width=1, border_color=BORDER).pack(side="right")
     recv_lbl = ctk.CTkLabel(send_card, text="Код получателя (только для отправки)",
                             text_color=DIM)
     recv_lbl.pack(anchor="w", padx=20, pady=(4, 0))
