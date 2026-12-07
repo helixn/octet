@@ -6,7 +6,7 @@ from tkinter import ttk
 
 import customtkinter as ctk
 
-from market_book import CREATOR_FEE_BPS, Settlement, TrainingBook, quote_units, usdt
+from market_book import CREATOR_FEE_BPS, Settlement, TrainingBook, quote_units
 
 
 def price_text(price):
@@ -180,14 +180,13 @@ class MarketWindow(ctk.CTkToplevel):
     def quote(self, *_):
         try:
             price, qty = self.values()
-            limit = Settlement(quote_units(price, qty))
+            limit = Settlement(quote_units(price, qty), qty)
             buying = self.side.get() == "Купить VC"
-            amount = limit.buyer_units if buying else limit.seller_units
             label = "Покупатель заплатит до" if buying else "Продавец получит от"
-            self.total.set(f"{label} {price_text(usdt(amount))} USDT при полном исполнении")
+            self.total.set(f"{label} {price_text(limit.gross_usdt)} USDT при полном исполнении")
             rate = price_text(Decimal(CREATOR_FEE_BPS) / 100)
             self.fee_info.set(f"Комиссия создателя {rate}% с покупателя · "
-                              f"по лимитной цене {price_text(usdt(limit.creator_units))} USDT")
+                              f"{price_text(limit.creator_vc)} VC · к получению {price_text(limit.buyer_vc)} VC")
             enabled = self.is_demo
         except ValueError as error:
             self.total.set(str(error))
@@ -206,7 +205,7 @@ class MarketWindow(ctk.CTkToplevel):
             return
         self.refresh()
         self.feedback.set(f"Исполнено {filled} VC · остаток {qty - filled} VC · "
-                          f"комиссия за исполнение {price_text(usdt(settled.creator_units))} USDT")
+                          f"комиссия за исполнение {price_text(settled.creator_vc)} VC")
 
     def cancel_order(self):
         sel = self.own_tree.selection()

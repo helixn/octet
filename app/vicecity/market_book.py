@@ -2,44 +2,45 @@
 from dataclasses import dataclass
 from decimal import Decimal
 
-# The price grid has six decimals. Four additional internal decimals preserve
-# a one-basis-point fee exactly across partial fills, even below one micro-USDT.
+# USDT prices use six decimals. Training VC balances use 1/10,000 VC so that
+# the fee accumulates exactly, independently of the USDT price and fill size.
 PRICE_SCALE = 10**6
 CREATOR_FEE_BPS = 1
 BASIS_POINTS = 10_000
-LEDGER_DECIMALS = 10
 
 
 def quote_units(price, quantity):
     return int(price * PRICE_SCALE) * quantity
 
 
-def usdt(ledger_units):
-    return Decimal(f"{ledger_units}e-{LEDGER_DECIMALS}")
-
-
 @dataclass(frozen=True)
 class Settlement:
-    """Gross execution value in micro-USDT; the buyer funds both credits."""
+    """The seller receives the entire USDT amount. The buyer receives VC net of the fee."""
     gross_micro: int
+    filled_vc: int
 
     @property
-    def creator_units(self):
-        return self.gross_micro * CREATOR_FEE_BPS
+    def gross_usdt(self):
+        return Decimal(f"{self.gross_micro}e-6")
 
     @property
-    def seller_units(self):
-        return self.gross_micro * BASIS_POINTS
+    def creator_vc_units(self):
+        return self.filled_vc * CREATOR_FEE_BPS
 
     @property
-    def buyer_units(self):
-        return self.seller_units + self.creator_units
+    def creator_vc(self):
+        return Decimal(f"{self.creator_vc_units}e-4")
+
+    @property
+    def buyer_vc(self):
+        units = self.filled_vc * BASIS_POINTS - self.creator_vc_units
+        return Decimal(f"{units}e-4")
 
 
 class TrainingBook:
     def __init__(self):
         # Synthetic liquidity is visible only after the user selects training.
-        self.creator_fee_units = 0
+        self.creator_fee_vc_units = 0
         self.orders = []
         for i in range(32):
             for side, cents in (("buy", 140 - i), ("sell", 144 + i)):
@@ -67,8 +68,9 @@ class TrainingBook:
             remaining -= fill
             if remaining == 0:
                 break
-        settled = Settlement(sum(quote_units(order[1], fill) for order, fill in fills))
-        self.creator_fee_units += settled.creator_units
+        settled = Settlement(sum(quote_units(order[1], fill) for order, fill in fills),
+                             count - remaining)
+        self.creator_fee_vc_units += settled.creator_vc_units
         for order, fill in fills:
             order[2] -= fill
         self.orders = [o for o in self.orders if o[2]]
