@@ -6,48 +6,12 @@ from tkinter import ttk
 
 import customtkinter as ctk
 
+from market_book import CREATOR_FEE_BPS, Settlement, TrainingBook, quote_units, usdt
+
 
 def price_text(price):
     whole, _, fraction = format(price, "f").partition(".")
     return whole + "," + fraction.rstrip("0").ljust(2, "0")
-
-
-class TrainingBook:
-    def __init__(self):
-        # Synthetic liquidity is visible only after the user selects training.
-        self.orders = []
-        for i in range(32):
-            for side, cents in (("buy", 140 - i), ("sell", 144 + i)):
-                self.orders.append([side, Decimal(cents) / 100, 8 + (i * 13 + cents) % 70, False])
-
-    def levels(self, side):
-        sizes = {}
-        for direction, price, count, _ in self.orders:
-            if side == direction:
-                sizes[price] = sizes.get(price, 0) + count
-        return sorted(sizes.items(), reverse=side == "buy")
-
-    def submit(self, side, price, count):
-        """Fill against resting prices, FIFO within a level. Keep an unfilled remainder."""
-        remaining = count
-        fills = []
-        for order in sorted(self.orders, key=lambda x: x[1], reverse=side == "sell"):
-            direction, limit, volume, own = order
-            if direction == side or (limit > price if side == "buy" else limit < price):
-                continue
-            if own:
-                raise ValueError("Сначала отмените встречную учебную заявку.")
-            fill = min(remaining, volume)
-            fills.append((order, fill))
-            remaining -= fill
-            if remaining == 0:
-                break
-        for order, fill in fills:
-            order[2] -= fill
-        self.orders = [o for o in self.orders if o[2]]
-        if remaining:
-            self.orders.append([side, price, remaining, True])
-        return count - remaining
 
 
 class MarketWindow(ctk.CTkToplevel):
@@ -68,6 +32,7 @@ class MarketWindow(ctk.CTkToplevel):
         self.mine = []
         self.feedback = ctk.StringVar(self)
         self.total = ctk.StringVar(self)
+        self.fee_info = ctk.StringVar(self)
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
 
@@ -139,6 +104,7 @@ class MarketWindow(ctk.CTkToplevel):
                                   fg_color=p["accent"], hover_color=p["border"], text_color=p["bg"])
         self.send.pack(side="right", padx=3)
         self.label(ticket, "", 13, "accent2", self.total).pack(anchor="w", padx=14)
+        self.label(ticket, "", 12, "dim", self.fee_info).pack(anchor="w", padx=14)
         self.label(ticket, "", 12, "dim", self.feedback).pack(anchor="w", padx=14, pady=(0, 5))
         self.refresh()
 
@@ -214,10 +180,18 @@ class MarketWindow(ctk.CTkToplevel):
     def quote(self, *_):
         try:
             price, qty = self.values()
-            self.total.set(f"Сумма по лимитной цене   {price_text(price * qty)} USDT")
+            limit = Settlement(quote_units(price, qty))
+            buying = self.side.get() == "Купить VC"
+            amount = limit.buyer_units if buying else limit.seller_units
+            label = "Покупатель заплатит до" if buying else "Продавец получит от"
+            self.total.set(f"{label} {price_text(usdt(amount))} USDT при полном исполнении")
+            rate = price_text(Decimal(CREATOR_FEE_BPS) / 100)
+            self.fee_info.set(f"Комиссия создателя {rate}% с покупателя · "
+                              f"по лимитной цене {price_text(usdt(limit.creator_units))} USDT")
             enabled = self.is_demo
         except ValueError as error:
             self.total.set(str(error))
+            self.fee_info.set("")
             enabled = False
         self.send.configure(state="normal" if enabled else "disabled")
 
@@ -226,12 +200,13 @@ class MarketWindow(ctk.CTkToplevel):
             return
         try:
             price, qty = self.values()
-            filled = self.training.submit("buy" if self.side.get() == "Купить VC" else "sell", price, qty)
+            filled, settled = self.training.submit("buy" if self.side.get() == "Купить VC" else "sell", price, qty)
         except ValueError as error:
             self.feedback.set(str(error))
             return
         self.refresh()
-        self.feedback.set(f"Учебная заявка · исполнено {filled} VC · в стакане {qty - filled} VC")
+        self.feedback.set(f"Исполнено {filled} VC · остаток {qty - filled} VC · "
+                          f"комиссия за исполнение {price_text(usdt(settled.creator_units))} USDT")
 
     def cancel_order(self):
         sel = self.own_tree.selection()
