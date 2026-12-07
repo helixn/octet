@@ -168,6 +168,52 @@ traffic is large (16 MiB), the attempt rate per card is in the tens of
 kH/s at HBM2 bandwidth — difficulty granularity is fine-grained enough for
 solo-style reward variance control.
 
+**Chain work (consensus change, declared 2026-12-07).** The weight of a
+block is the exact Bitcoin-style quotient
+
+```
+work(target) = floor(2^256 / target)
+chain work   = Σ work(target_i)          # 256-bit sum, saturating
+```
+
+computed in exact 256-bit unsigned arithmetic (`vice_core::work_for_target`,
+`u256.rs`; identity `floor(N/t) = (NOT(t)+1) div t + 1` for N = 2^256,
+proved in the module doc). Fork choice compares these sums. This replaces
+the pre-change quantization `work ∝ 2^(leading zero bits of target)`, which
+scored every target inside the same [2^k, 2^(k+1)) bucket identically
+(0x3fff… and 0x2000… weighed the same) and saturated hard targets at 128
+bits. The flat testnet/mainnet genesis target 0xff…ff weighs exactly 1, so
+on a single-difficulty chain nothing observable changes: cumulative work ==
+block count. Honesty note (per §1): exact work accounting makes fork choice
+faithful to accumulated hashrate; it does **not** defend against a majority
+hashrate by itself — a 51% rewrite of recent history stays an economic
+problem, and the accepted answer is launch finality/checkpointing (§7.1,
+implemented 2026-12-07; context in §8, §9 items 6–8), not the accounting.
+
+### 7.1 Checkpoint finality (VC/checkpoint/1, implemented 2026-12-07)
+
+A checkpoint pins one canonical block hash at one height. A configured set
+of signer keys (ML-DSA-65, the same primitive as every transaction
+signature) signs the domain-separated digest
+
+```
+digest = BLAKE2b-256( "VC/checkpoint/1" ‖ le64(height) ‖ hash32 )
+```
+
+Once `threshold` distinct configured signers have produced verifying
+signatures, the checkpoint is FINAL and consensus refuses any candidate
+chain that rewrites the pinned block (`chain contradicts checkpoint at
+height H`). Independently of any checkpoint, a reorg deeper than
+`MAX_REORG_DEPTH = 500` tip blocks is rejected (`reorg deeper than
+MAX_REORG_DEPTH without checkpoint`) unless the candidate crosses a
+finalized checkpoint — a deep rewrite that must reproduce the checkpointed
+block is exactly the rewrite finality already forbids. Trust cost and
+availability dependency: docs/crypto.md §6. Implementation:
+`vice_core::checkpoint` (pure validation), enforcement in the node fork
+choice; collection over RPC (`/api/checkpoint`, `/api/checkpoints`,
+`/api/finality`) and `vicd checkpoint message|sign|submit`.
+
+
 ## 8. Attack analysis (honest)
 
 | Adversary | Outcome |
@@ -183,7 +229,7 @@ solo-style reward variance control.
   the capacity floor over time — but note the Ethash/Linzhi precedent
   (§9.6): a known schedule does not stop ASIC vendors, the real cost
   driver is the growing re-key and capacity floor |
-| Rentable cloud HBM2 (V100/A100 fleet) | **the real threat** for a small network; requires strong finality/checkpointing at launch and a conservative emission ramp |
+| Rentable cloud HBM2 (V100/A100 fleet) | **the real threat** for a small network; requires strong finality/checkpointing at launch (VC/checkpoint/1, §7.1 — implemented 2026-12-07) and a conservative emission ramp |
 | Precomputation | bounded by per-block re-keying: work past one block is worthless |
 | Light-miner abuse | dataset item derivation is ~50× the cost of a read at full scale; deriving everything per access is strictly worse |
 | Unreviewed-design bugs | the primary risk; hence draft status and mandatory public review before any testnet |
@@ -214,8 +260,9 @@ solo-style reward variance control.
    the algorithm prices CPU mining ~3–4× worse per attempt than a GPU,
    and v0.3 puts the botnet/ASIC floor at its lowest at genesis (4 GiB
    fits an 8 GB-RAM PC; 4 GiB-class DRAM is inside existing mining-ASIC
-   memory). The growth schedule raises the floor yearly. Candidate
-   mitigations: launch-time finality/checkpointing, emission ramp, or a
+   memory). The growth schedule raises the floor yearly. Mitigations:
+   launch-time finality/checkpointing (§7.1 — implemented 2026-12-07),
+   emission ramp, or a
    future latency-bound stage (see 5). Ethash/Linzhi precedent: a public
    growth schedule alone does not deter ASIC vendors.
 
