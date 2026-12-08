@@ -619,7 +619,7 @@ def build_dashboard(root, settings, T, wallet, gpus, restart_app, first_page):
     def open_market():
         nonlocal market_window
         if market_window is None or not market_window.winfo_exists():
-            market_window = MarketWindow(root, T)
+            market_window = MarketWindow(root, T, APPDATA_DIR / "market-training" / (wallet_commit() + ".sqlite3"))
         market_window.deiconify()
         market_window.lift()
         market_window.focus_set()

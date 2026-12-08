@@ -1,4 +1,4 @@
-"""VC/USDT order book. The training book exists only while its window is open."""
+"""VC/USDT order book. The training book exists in a local simulated account."""
 from decimal import Decimal
 import re
 import tkinter as tk
@@ -6,7 +6,7 @@ from tkinter import ttk
 
 import customtkinter as ctk
 
-from market_book import CREATOR_FEE_BPS, Settlement, TrainingBook, quote_units
+from market_book import CREATOR_FEE_BPS, Settlement, TrainingBook, quote_units, usdt
 
 
 def price_text(price):
@@ -15,7 +15,7 @@ def price_text(price):
 
 
 class MarketWindow(ctk.CTkToplevel):
-    def __init__(self, parent, palette):
+    def __init__(self, parent, palette, account_path=None):
         super().__init__(parent)
         self.title("Vice City · Обмен VC/USDT")
         self.configure(fg_color=palette["bg"])
@@ -23,7 +23,7 @@ class MarketWindow(ctk.CTkToplevel):
         self.geometry("760x590")
         self.minsize(630, 510)
         self.colors = p = palette
-        self.training = TrainingBook()
+        self.training = TrainingBook(account_path)
         self.side = ctk.StringVar(self, "Купить VC")
         self.mode = ctk.StringVar(self, "Рынок")
         self.price = ctk.StringVar(self, "1")
@@ -53,6 +53,11 @@ class MarketWindow(ctk.CTkToplevel):
         self.tabs.grid(row=2, column=0, sticky="nsew", padx=18)
         book = self.tabs.add("Стакан")
         own = self.tabs.add("Мои заявки")
+        account = self.tabs.add("Баланс")
+        self.available_label = self.label(account, "", 16, "accent2")
+        self.available_label.pack(anchor="w", padx=12, pady=(16, 8))
+        self.held_label = self.label(account, "", 14, "dim")
+        self.held_label.pack(anchor="w", padx=12)
         book.grid_columnconfigure((0, 1), weight=1, uniform="side")
         book.grid_rowconfigure(0, weight=1)
         style = ttk.Style(self)
@@ -134,6 +139,13 @@ class MarketWindow(ctk.CTkToplevel):
         demo = self.is_demo
         self.status.configure(text="Учебные заявки · средства кошелька не используются" if demo
                               else "Торговый сервис не подключён")
+        held_vc, held_units = self.training.reserved()
+        self.available_label.configure(text=(
+            f"Доступно    {self.training.balance_vc - held_vc} VC    ·    "
+            f"{price_text(usdt(self.training.balance_units - held_units))} USDT" if demo
+            else "Торговый сервис не подключён"))
+        self.held_label.configure(text=(
+            f"В заявках    {held_vc} VC    ·    {price_text(usdt(held_units))} USDT" if demo else ""))
         for side, tree in self.trees.items():
             tree.delete(*tree.get_children())
             levels = self.training.levels(side) if demo else []
@@ -180,13 +192,14 @@ class MarketWindow(ctk.CTkToplevel):
     def quote(self, *_):
         try:
             price, qty = self.values()
-            limit = Settlement(quote_units(price, qty), qty)
+            limit = Settlement(quote_units(price, qty))
             buying = self.side.get() == "Купить VC"
+            amount = limit.buyer_units if buying else limit.seller_units
             label = "Покупатель заплатит до" if buying else "Продавец получит от"
-            self.total.set(f"{label} {price_text(limit.gross_usdt)} USDT при полном исполнении")
+            self.total.set(f"{label} {price_text(usdt(amount))} USDT при полном исполнении")
             rate = price_text(Decimal(CREATOR_FEE_BPS) / 100)
             self.fee_info.set(f"Комиссия создателя {rate}% с покупателя · "
-                              f"{price_text(limit.creator_vc)} VC · к получению {price_text(limit.buyer_vc)} VC")
+                              f"по лимитной цене {price_text(usdt(limit.creator_units))} USDT")
             enabled = self.is_demo
         except ValueError as error:
             self.total.set(str(error))
@@ -201,15 +214,21 @@ class MarketWindow(ctk.CTkToplevel):
             price, qty = self.values()
             filled, settled = self.training.submit("buy" if self.side.get() == "Купить VC" else "sell", price, qty)
         except ValueError as error:
+            self.refresh()
             self.feedback.set(str(error))
             return
         self.refresh()
         self.feedback.set(f"Исполнено {filled} VC · остаток {qty - filled} VC · "
-                          f"комиссия за исполнение {price_text(settled.creator_vc)} VC")
+                          f"комиссия за исполнение {price_text(usdt(settled.creator_units))} USDT")
 
     def cancel_order(self):
         sel = self.own_tree.selection()
         if self.is_demo and sel:
-            self.training.orders.remove(self.mine[int(sel[0])])
+            try:
+                self.training.cancel(self.mine[int(sel[0])])
+            except ValueError as error:
+                self.refresh()
+                self.feedback.set(str(error))
+                return
             self.refresh()
             self.feedback.set("Остаток учебной заявки отменён")
