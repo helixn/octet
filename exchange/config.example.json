@@ -1,0 +1,47 @@
+{
+  "_comment": "Пример конфига биржи VC/USDT. Значения — заглушки; токены живут ТОЛЬКО в переменных окружения, никогда здесь.",
+
+  "db": "exchange.sqlite3",
+  "host": "127.0.0.1",
+  "port": 9400,
+
+  "node_rpc": "http://127.0.0.1:8079",
+  "seed_file": "exchange_seed.hex",
+
+  "solana_rpc": "https://api.mainnet-beta.solana.com",
+  "usdt_mint": "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+  "_comment_usdt_mint": "mainnet USDT (официальный Tether). Для тестов devnet: 4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+  "hot_wallet_pubkey": "REPLACE_hot_wallet_base58",
+  "hot_wallet_token_account": "REPLACE_ata_usdt_hot_wallet",
+  "hot_wallet_seed_file": "hot_wallet_seed.hex",
+  "allow_sign": false,
+
+  "fee_wallet": "REPLACE_fee_wallet_base58",
+  "memo_prefix": "vce:",
+  "confirmations": 6,
+  "min_deposit_usdt": "1.00",
+
+  "withdrawal_fee_reserve": {
+    "vc": 0,
+    "usdt": "0.00"
+  },
+
+  "admin_token_env": "VC_EXCHANGE_ADMIN_TOKEN",
+  "signer_token_env": "VC_EXCHANGE_SIGNER_TOKEN",
+  "_comment_reserve": "10%-ый security reserve — уровень протокола VC (доля эмиссии майнинга, настраивается в ноде). Биржевой счёт 'reserve' — только накопитель комиссий сделок (аудит), инвариантов не блокирует.",
+
+  "poll_seconds": 15,
+
+  "server_url": "http://127.0.0.1:9400",
+  "state_db": "signer_state.sqlite3",
+  "alert_log": "signer_alerts.log",
+  "policy": {
+    "per_user_day_max_usdt": "50000.00",
+    "per_user_day_max_vc": 1000,
+    "per_withdraw_max_usdt": "10000.00",
+    "per_withdraw_max_vc": 250,
+    "new_address_cooldown_hours": 24,
+    "max_withdrawals_per_hour": 60,
+    "emergency_stop_file": "emergency_stop.flag"
+  }
+}

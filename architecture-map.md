@@ -22,6 +22,19 @@
   и очереди подключённой ноды. `coast_ui.py` отвечает за воспроизведение заставки и панораму.
   Фильм `assets/coast_flight.webp` собирается отдельно скриптом
   `scripts/render_coast.py` и входит в Windows-сборку вместе с обложкой.
+- **Кастодиальная биржа VC/USDT.** `exchange/` — серверный учёт (stdlib +
+  dilithium-py; solders за import-guard): `engine.py` (многопользовательский
+  стакан с арифметикой market_book — ledger 1e-10, сетка 1e-6, комиссия 10 б.п.
+  с покупателя, fee_units копятся на системном счёте `reserve`), `store.py`
+  (SQLite один писатель, append-only журнал — балансы пересчитываемы),
+  `server.py` (ThreadingHTTPServer, вход ML-DSA-65 challenge/response, SSE,
+  admin/signer-токены из env), `chains/vc_chain.py` (депозитные адреса из
+  дерева сида `blake2b("VC/exchange-deposit"‖seed‖uid)`, 6 подтверждений;
+  вывод через /api/tx_unsigned + подпись txid), `chains/solana_chain.py`
+  (SPL-депозиты с memo-тегом: жёсткие mint/dest/memo/confirmed; manual packet
+  по умолчанию), `signer.py` (автоподписчик с политикой и файлом-рубильником,
+  docs/exchange-signer.md), `admin.py` (CLI: ключи/выводы/резерв/журнал;
+  sk никогда в stdout). Клиент кошелька — `app/vicecity/exchange_client.py`.
 - **Контракты (спека):** `docs/pow.md` (OctetHash v0.1), `docs/crypto.md`
   (PQ-подписи ML-DSA/SLH-DSA/ML-KEM, уровни приватности Tier 1–3),
   `docs/DIRECTION-octet.md`. Единственный источник истины по математике.
