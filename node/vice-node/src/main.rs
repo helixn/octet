@@ -24,6 +24,8 @@ fn main() {
     let mut miner_commit = String::new();
     let mut mainnet = false;
     let mut dev_pool_no_verify = false;
+    let mut reserve_address: Option<String> = None;
+    let mut reserve_activation: Option<u64> = None;
     let mut checkpoint_keys: Option<PathBuf> = None;
     let mut args = argv.into_iter();
     while let Some(arg) = args.next() {
@@ -41,6 +43,22 @@ fn main() {
             "--miner-commit" => miner_commit = args.next().unwrap_or_default(),
             "--mainnet" => mainnet = true,
             "--dev-pool-no-verify" => dev_pool_no_verify = true,
+            // Network RESERVE overrides (docs/pow.md §7.2). The address
+            // accepts a vc1… address or a 64-hex commit digest; ALL nodes
+            // must agree on these values — they are consensus parameters.
+            "--reserve-address" => {
+                reserve_address = Some(args.next().unwrap_or_default())
+            }
+            "--reserve-activation-height" => {
+                match args.next().and_then(|v| v.parse::<u64>().ok()) {
+                    Some(h) => reserve_activation = Some(h),
+                    None => {
+                        eprintln!("--reserve-activation-height needs a \
+                                   non-negative integer");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--checkpoint-keys" => {
                 checkpoint_keys = Some(PathBuf::from(args.next().unwrap_or_default()))
             }
@@ -51,7 +69,27 @@ fn main() {
         eprintln!("--dev-pool-no-verify is limited to testnet");
         std::process::exit(2);
     }
-    let params = if mainnet { vice_core::MAINNET } else { vice_core::TESTNET };
+    let mut params = if mainnet { vice_core::MAINNET } else { vice_core::TESTNET };
+    if let Some(raw) = &reserve_address {
+        // accept a vc1… address (decoded to its commit digest) or a raw
+        // 64-hex commit — both are the same address encoding
+        let digest = match vice_core::addr::vc_commit_from_address(raw) {
+            Some(d) => Some(d),
+            None if raw.len() == 64 => hex::decode(raw).ok()
+                .and_then(|b| <[u8; 32]>::try_from(b).ok()),
+            _ => None,
+        };
+        match digest {
+            Some(d) => params.reserve_address = d,
+            None => {
+                eprintln!("--reserve-address: not a vc1… address or 64-hex commit");
+                std::process::exit(2);
+            }
+        }
+    }
+    if let Some(h) = reserve_activation {
+        params.reserve_activation_height = h;
+    }
     if miner_commit.is_empty() {
         let kp = vice_core::addr::keygen();
         let vk = vice_core::addr::vk_bytes(&kp.vk);
@@ -105,6 +143,14 @@ fn main() {
         if mainnet { "mainnet" } else { "testnet" },
         datadir.display()
     );
+    if params.reserve_bps > 0 {
+        println!(
+            "reserve: {} bps -> {} starting at height {}",
+            params.reserve_bps,
+            vice_core::addr::vc_address_from_commit(&params.reserve_address),
+            params.reserve_activation_height,
+        );
+    }
     let node = vice_node::node::NodeState::open_cfg(
         params, datadir, miner_commit, peers, dev_pool_no_verify,
         ck_signers, ck_threshold,

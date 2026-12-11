@@ -17,6 +17,24 @@ pub struct Params {
     /// template and validation disagree at 0).
     pub retarget_interval: u64,
     pub max_block_bytes: usize,
+    /// Emission share diverted to the network RESERVE at/after
+    /// `reserve_activation_height`, in basis points (10000 = 100%).
+    /// Default 1000 = 10%. Must be <= 10000; the reserve share is clamped
+    /// to the block subsidy regardless (so the miner side never underflows).
+    pub reserve_bps: u16,
+    /// Reserve payout lock: the transparent commit digest (BLAKE2b-256(vk))
+    /// — the exact same address encoding as any regular VC payout output
+    /// (`TxOut.commit`); the vc1… form is bech32m over this same digest.
+    /// The genesis default is the all-zero digest (no vk maps to it — an
+    /// unspendable placeholder): operators MUST override it (vicd
+    /// --reserve-address) before activating the split.
+    pub reserve_address: [u8; 32],
+    /// First height at which the reserve split is consensus-enforced.
+    /// Below it every block validates by the old rule (100% to miner), so
+    /// existing chains stay byte-compatible. Default u64::MAX = dormant:
+    /// a running testnet flips it only when all nodes agree on the same
+    /// value (docs/pow.md §7.2).
+    pub reserve_activation_height: u64,
 }
 
 /// Mainnet v0.3 genesis: 4 GiB profile, subsidy 10 VC, halving ~1 year.
@@ -30,6 +48,9 @@ pub const MAINNET: Params = Params {
     block_time_secs: 120,
     retarget_interval: 10,
     max_block_bytes: 1_048_576,
+    reserve_bps: 1000,
+    reserve_address: [0u8; 32], // placeholder — override before activation
+    reserve_activation_height: u64::MAX, // dormant until operators flip it
 };
 
 /// Testnet: fast profile, everything allowed — this is a playground.
@@ -41,12 +62,29 @@ pub const TESTNET: Params = Params {
     block_time_secs: 120,
     retarget_interval: 10,
     max_block_bytes: 1_048_576,
+    reserve_bps: 1000,
+    reserve_address: [0u8; 32], // placeholder — override before activation
+    reserve_activation_height: u64::MAX, // dormant until operators flip it
 };
 
 /// Subsidy at a given height (halving, pow.md §7 follow-up).
 pub fn subsidy_at(p: &Params, height: u64) -> u64 {
     let halvings = height / p.halving_interval;
     p.subsidy.saturating_sub(halvings.min(63))
+}
+
+/// Reserve share of a block's subsidy at a given height (docs/pow.md §7.2).
+/// Returns 0 below `reserve_activation_height` (old rule: 100% to the miner)
+/// and `floor(subsidy * reserve_bps / 10000)` at/after it, clamped to the
+/// subsidy. The integer remainder (dust) therefore belongs to the MINER by
+/// construction: `miner_share = subsidy − reserve_share`.
+pub fn reserve_share(p: &Params, height: u64) -> u64 {
+    if height < p.reserve_activation_height {
+        return 0;
+    }
+    let subsidy = subsidy_at(p, height);
+    let share = (subsidy as u128 * p.reserve_bps as u128 / 10_000) as u64;
+    share.min(subsidy)
 }
 
 /// Difficulty retarget (Phase 2d, §9): per-block adjustment clamped to ±4x.
@@ -111,6 +149,46 @@ pub fn next_target(prev_target: &[u8; 32], actual_secs: u64,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Split math: floor division, dust to the miner, bps 0/1000/2500,
+    /// odd subsidies from the halving schedule, and the MAX/0 activation
+    /// edges. The clamp only matters for a misconfigured bps > 10000.
+    #[test]
+    fn reserve_split_rounding_and_edges() {
+        let base = Params {
+            reserve_activation_height: 0,
+            ..TESTNET
+        };
+        // 10% of the standard 10 VC subsidy: exactly 1 VC to the reserve
+        let share = reserve_share(&base, 1);
+        assert_eq!(share, 1, "10% of 10 = 1");
+        assert_eq!(subsidy_at(&base, 1) - share, 9, "miner keeps 9");
+        // bps 0 disables the diversion at any height
+        let off = Params { reserve_bps: 0, ..base };
+        assert_eq!(reserve_share(&off, 100), 0);
+        // 25% of 10 = 2.5 -> floor 2; the 0.5 dust stays with the miner
+        let q25 = Params { reserve_bps: 2500, ..base };
+        assert_eq!(reserve_share(&q25, 1), 2);
+        assert_eq!(subsidy_at(&q25, 1) - reserve_share(&q25, 1), 8);
+        // odd subsidy (post-halving): 7 VC at 25% = 1.75 -> 1, miner 6
+        let odd_h = TESTNET.halving_interval * 3; // subsidy 7
+        assert_eq!(subsidy_at(&q25, odd_h), 7);
+        assert_eq!(reserve_share(&q25, odd_h), 1);
+        // tiny subsidy: 1 VC at 10% = 0.1 -> 0 (miner keeps everything)
+        let tiny_h = TESTNET.halving_interval * 9; // subsidy 1
+        assert_eq!(reserve_share(&base, tiny_h), 0);
+        // generic rounding: floor(1048576*1000/10000) checked via u128 math
+        let big = Params { subsidy: 1_048_576, ..base };
+        assert_eq!(reserve_share(&big, 1), 104_857); // .6 truncated
+        // clamp: a misconfigured bps can never exceed the subsidy
+        let over = Params { reserve_bps: u16::MAX, ..base };
+        assert_eq!(reserve_share(&over, 1), 10);
+        // activation boundary: below -> 0 (old rule), at/after -> split
+        let late = Params { reserve_activation_height: 10, ..base };
+        assert_eq!(reserve_share(&late, 9), 0, "pre-activation: old rule");
+        assert_eq!(reserve_share(&late, 10), 1, "activation block splits");
+        assert_eq!(reserve_share(&late, 11), 1);
+    }
 
     #[test]
     fn fast_blocks_tighten_target() {

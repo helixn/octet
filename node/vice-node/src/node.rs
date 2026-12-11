@@ -216,6 +216,24 @@ impl NodeState {
         // timestamp, unspendable coinbase commit (no vk maps to all-zero
         // digest). The miner's first reward arrives in block 1's coinbase.
         let subsidy = vice_core::params::subsidy_at(&self.params, 0);
+        // A FRESH genesis already respects the reserve rule when activation
+        // is 0 (existing datadirs keep their pinned genesis in chain.jsonl;
+        // the default activation is dormant, so byte-compat holds there).
+        let share = vice_core::params::reserve_share(&self.params, 0);
+        let mut cb_outputs = vec![vice_core::tx::TxOut {
+            commit: hex::encode([0u8; 32]),
+            amount: subsidy - share,
+            note_commit: None,
+            pool_out: None,
+        }];
+        if share > 0 {
+            cb_outputs.push(vice_core::tx::TxOut {
+                commit: hex::encode(self.params.reserve_address),
+                amount: share,
+                note_commit: None,
+                pool_out: None,
+            });
+        }
         let coinbase = Transaction {
             version: 1,
             inputs: vec![vice_core::tx::TxIn {
@@ -226,12 +244,7 @@ impl NodeState {
                 note_spend: None,
                 proof_spend: None,
             }],
-            outputs: vec![vice_core::tx::TxOut {
-                commit: hex::encode([0u8; 32]),
-                amount: subsidy,
-                note_commit: None,
-                pool_out: None,
-            }],
+            outputs: cb_outputs,
             offer: None,
             pool_payment: None,
             pool_receipt: None,
@@ -967,9 +980,27 @@ impl NodeState {
     }
 
     /// 2c: block template — coinbase (subsidy) + all mempool txs.
+    /// Post-reserve-activation the coinbase carries the consensus-required
+    /// reserve output (pow.md §7.2), so any miner building on this template
+    /// produces a valid block automatically.
     pub fn template(&self, coinbase_commit: &str) -> Block {
         let height = self.blocks.len() as u64;
         let subsidy = vice_core::params::subsidy_at(&self.params, height);
+        let reserve = vice_core::params::reserve_share(&self.params, height);
+        let mut outputs = vec![vice_core::tx::TxOut {
+            commit: coinbase_commit.to_string(),
+            amount: subsidy - reserve,
+            note_commit: None,
+            pool_out: None,
+        }];
+        if reserve > 0 {
+            outputs.push(vice_core::tx::TxOut {
+                commit: hex::encode(self.params.reserve_address),
+                amount: reserve,
+                note_commit: None,
+                pool_out: None,
+            });
+        }
         let mut txs = vec![Transaction {
             version: 1,
             inputs: vec![vice_core::tx::TxIn {
@@ -980,12 +1011,7 @@ impl NodeState {
                 note_spend: None,
                 proof_spend: None,
             }],
-            outputs: vec![vice_core::tx::TxOut {
-                commit: coinbase_commit.to_string(),
-                amount: subsidy,
-                note_commit: None,
-                pool_out: None,
-            }],
+            outputs,
             offer: None,
             pool_payment: None,
             pool_receipt: None,
@@ -1084,18 +1110,21 @@ impl NodeState {
     /// 2d+: minejob — pin the current template behind a job id so the miner
     /// can submit a solution for exactly the block it worked on.
     /// Pool fee (optional): the coinbase splits the subsidy between the
-    /// miner commit and the pool fee commit — conservation is enforced by
-    /// the existing rule (coinbase outputs sum == subsidy).
+    /// miner commit and the pool fee commit — the fee is taken from the
+    /// MINER's post-reserve share only, so the consensus reserve output
+    /// (pow.md §7.2) is never touched by pool accounting.
     pub fn minejob(&mut self, coinbase_commit: &str,
                    fee_commit: Option<&str>, fee_amount: u64) -> serde_json::Value {
         let mut block = self.template(coinbase_commit);
         // fee split FIRST — pow_header/merkle must reflect the final coinbase
-        let subsidy = vice_core::params::subsidy_at(&self.params,
-                                                    block.header.height);
+        let height = block.header.height;
+        let subsidy = vice_core::params::subsidy_at(&self.params, height);
+        let reserve = vice_core::params::reserve_share(&self.params, height);
+        let miner_share = subsidy - reserve;
         if let (Some(fc), true) = (fee_commit,
-                                   fee_amount > 0 && fee_amount < subsidy) {
+                                   fee_amount > 0 && fee_amount < miner_share) {
             if let Some(miner_out) = block.txs[0].outputs.first_mut() {
-                miner_out.amount = subsidy - fee_amount;
+                miner_out.amount = miner_share - fee_amount;
             }
             block.txs[0].outputs.push(vice_core::tx::TxOut {
                 commit: fc.to_string(),
@@ -1126,6 +1155,10 @@ impl NodeState {
             "seed_block": seed_block,
             "target": target,
             "subsidy": subsidy,
+            // the reserve output the pinned block already contains (0 = old
+            // shape); tools display it, the template guarantees validity
+            "reserve_amount": reserve,
+            "reserve_address": hex::encode(self.params.reserve_address),
         })
     }
 
@@ -1745,6 +1778,31 @@ fn route(method: &str, url: &str, body: &str, st: &mut NodeState)
                 "peers": st.peers.len(),
                 "network": if st.params.profile.cache_words == 2048 {
                     "testnet" } else { "mainnet" },
+            });
+            (200, j.to_string())
+        }
+        // consensus economics (docs/pow.md §7.2): the reserve split is shown
+        // for the NEXT block the miner would build on this tip.
+        ("GET", "/api/params/info") => {
+            let next_height = st.blocks.len() as u64;
+            let j = serde_json::json!({
+                "network": if st.params.profile.cache_words == 2048 {
+                    "testnet" } else { "mainnet" },
+                "subsidy": vice_core::params::subsidy_at(
+                    &st.params, next_height),
+                "halving_interval": st.params.halving_interval,
+                "block_time_secs": st.params.block_time_secs,
+                "retarget_interval": st.params.retarget_interval,
+                "max_block_bytes": st.params.max_block_bytes,
+                "reserve": {
+                    "bps": st.params.reserve_bps,
+                    "address_hex": hex::encode(st.params.reserve_address),
+                    "address_vc1": vice_core::addr::vc_address_from_commit(
+                        &st.params.reserve_address),
+                    "activation_height": st.params.reserve_activation_height,
+                    "next_block_share": vice_core::params::reserve_share(
+                        &st.params, next_height),
+                },
             });
             (200, j.to_string())
         }

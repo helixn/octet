@@ -319,6 +319,13 @@ pub enum ValidationError {
     TargetNotMet,
     CoinbaseMissing,
     CoinbaseWrongSubsidy { expected: u64, got: u64 },
+    /// Post-activation reserve split violations (docs/pow.md §7.2): the
+    /// coinbase must carry EXACTLY one output locked to params.reserve_address
+    /// paying exactly reserve_share; everything else (miner, pool fee)
+    /// receives the remainder including the rounding dust.
+    CoinbaseReserveMissing { expected: u64 },
+    CoinbaseReserveOutputs { count: usize },
+    CoinbaseReserveWrongAmount { expected: u64, got: u64 },
     CoinbaseHeightMismatch { expected: u64 },
     SeedBlockMismatch { expected: String, got: String },
     TargetMismatch { expected: String, got: String },
@@ -469,6 +476,36 @@ pub fn validate_block(
             expected: expected_subsidy,
             got: cb_out,
         });
+    }
+    // Reserve split (docs/pow.md §7.2), enforced ONLY at/after activation —
+    // pre-activation blocks validate by the old rule above (byte-compat).
+    // Shape: exactly ONE output locked to params.reserve_address paying
+    // exactly reserve_share = floor(subsidy * reserve_bps / 10000); less,
+    // more, a second reserve output, or a different reserve address all
+    // fail. The miner side (and optional pool-fee outputs) absorbs the
+    // remainder — the rounding dust deterministically belongs to the miner.
+    let reserve_share = crate::params::reserve_share(params, height);
+    if reserve_share > 0 {
+        let reserve_commit = hex::encode(params.reserve_address);
+        let mut reserve_outs =
+            coinbase.outputs.iter().filter(|o| o.commit == reserve_commit);
+        let Some(reserve_out) = reserve_outs.next() else {
+            return Err(ValidationError::CoinbaseReserveMissing {
+                expected: reserve_share,
+            });
+        };
+        if reserve_outs.next().is_some() {
+            return Err(ValidationError::CoinbaseReserveOutputs {
+                count: coinbase.outputs.iter()
+                    .filter(|o| o.commit == reserve_commit).count(),
+            });
+        }
+        if reserve_out.amount != reserve_share {
+            return Err(ValidationError::CoinbaseReserveWrongAmount {
+                expected: reserve_share,
+                got: reserve_out.amount,
+            });
+        }
     }
     let cb_txid_hex = hex::encode(coinbase.txid());
     let mut next: UtxoSet = utxo.clone();

@@ -121,8 +121,14 @@ fn bech32m_checksum(hrp: &str, data: &[u8]) -> [u8; 6] {
 /// wallet (pinned by the golden test below) and the spec-compliant JS
 /// arbiter; all three share the same polymod.
 pub fn vc_address(vk: &[u8]) -> String {
-    let digest = commit_of_vk(vk);
-    let data5 = convertbits(&digest, 8, 5);
+    vc_address_from_commit(&commit_of_vk(vk))
+}
+
+/// vc1… from an ALREADY-HASHED commit digest — the same encoding used for
+/// payouts (consensus locks outputs on the commit; the reserve address in
+/// Params is stored as this digest).
+pub fn vc_address_from_commit(digest: &[u8; 32]) -> String {
+    let data5 = convertbits(digest, 8, 5);
     let mut s = String::from("vc1");
     for &g in &data5 {
         s.push(CHARSET[g as usize] as char);
@@ -131,6 +137,45 @@ pub fn vc_address(vk: &[u8]) -> String {
         s.push(CHARSET[c as usize] as char);
     }
     s
+}
+
+/// Decode a vc1… address back to its 32-byte commit digest (the inverse of
+/// `vc_address_from_commit`; checksum-verified). Used by the CLI to accept
+/// human addresses where consensus stores the raw digest.
+pub fn vc_commit_from_address(addr: &str) -> Option<[u8; 32]> {
+    // bech32(m) is strictly single-case; accept lowercase or uppercase
+    if addr != addr.to_lowercase() && addr != addr.to_uppercase() {
+        return None;
+    }
+    let addr = addr.to_lowercase();
+    let sep = addr.rfind('1')?;
+    if &addr[..sep] != "vc" || sep + 7 > addr.len() {
+        return None; // 6 checksum chars minimum after the separator
+    }
+    let mut data5 = Vec::with_capacity(addr.len() - sep - 1);
+    for ch in addr.as_bytes()[sep + 1..].iter() {
+        let idx = CHARSET.iter().position(|&c| c == *ch)?;
+        data5.push(idx as u8);
+    }
+    // checksum: polymod(hrp ‖ data ‖ checksum) == BECH32M_CONST (BIP-350).
+    // polymod always returns < 2^30, so the check is against the low 30
+    // bits of the constant — exactly the bits the encoder XORs in (the
+    // encoder only ever extracts 30 bits from `polymod ^ CONST`).
+    let mut values = hrp_expand("vc");
+    values.extend_from_slice(&data5);
+    if polymod(&values) != (BECH32M_CONST & 0x3fff_ffff) {
+        return None;
+    }
+    // 32 bytes -> 52 groups (260 bits): the reverse conversion re-emits a
+    // padded 33rd byte (up to 4 bits). The bech32m checksum above covers
+    // every group including the padding, so truncating it is safe.
+    let payload = convertbits(&data5[..data5.len() - 6], 5, 8);
+    if payload.len() != 32 && payload.len() != 33 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&payload[..32]);
+    Some(out)
 }
 
 fn convertbits(data: &[u8], from: u32, to: u32) -> Vec<u8> {
@@ -184,6 +229,32 @@ mod tests {
         let vk2 = vk_from_bytes(&vk_bytes(&kp.vk)).expect("decode vk");
         let msg = b"roundtrip";
         assert!(verify(&vk2, msg, &sign(&sk2, msg)));
+    }
+
+    /// vc1 decode is the exact inverse of encode, rejects corrupted
+    /// checksums/wrong-length payloads, and accepts UPPERCASE (BIP-350).
+    #[test]
+    fn vc1_address_decodes_back_to_commit() {
+        let kp = keygen();
+        let vk = vk_bytes(&kp.vk);
+        let addr = vc_address(&vk);
+        let commit = vc_commit_from_address(&addr).expect("decode");
+        assert_eq!(commit, commit_of_vk(&vk));
+        assert_eq!(
+            vc_commit_from_address(&addr.to_uppercase()),
+            Some(commit), "uppercase must decode identically"
+        );
+        // single-char corruption must flip the bech32m checksum
+        let mut bad = addr.clone();
+        let last = bad.pop().expect("non-empty");
+        bad.push(if last == 'q' { 'p' } else { 'q' });
+        assert_eq!(vc_commit_from_address(&bad), None, "bad checksum rejected");
+        assert_eq!(vc_commit_from_address("vc1"), None);
+        assert_eq!(vc_commit_from_address("bc1qqwtf"), None, "wrong hrp");
+        // pinned Python-wallet golden: digest must match the golden vector
+        let vk_pattern: Vec<u8> = (0..1952usize).map(|i| ((i * 7) % 256) as u8).collect();
+        let golden = "vc1jdd87mjx62rs8v6mmatuy73tkjveh9v0kgxhcjdth6fgvx0ws6yqvv7y6n";
+        assert_eq!(vc_commit_from_address(golden), Some(commit_of_vk(&vk_pattern)));
     }
 }
 
