@@ -213,9 +213,10 @@ availability dependency: docs/crypto.md §6. Implementation:
 choice; collection over RPC (`/api/checkpoint`, `/api/checkpoints`,
 `/api/finality`) and `vicd checkpoint message|sign|submit`.
 
-### 7.2 Резерв сети: 10% эмиссии на консервативно-защищённый адрес (реализовано 2026-12-11)
+### 7.2 Резерв сети: 5% эмиссии на консервативно-защищённый адрес (реализовано 2026-12-11)
 
-Часть эмиссии каждого блока (по умолчанию 10%) отправляется не майнеру, а
+Часть эмиссии каждого блока (по умолчанию 5%; доля — параметр сети
+`reserve_bps`, механизм консенсуса от неё не зависит) отправляется не майнеру, а
 адресу РЕЗЕРВА сети — накопленным средствам, предназначенным для компенсации
 пользователям при откате истории атакой 51% (сама компенсация — офчейн-
 процедура оператора; протокол только аккумулирует средства).
@@ -224,7 +225,7 @@ choice; collection over RPC (`/api/checkpoint`, `/api/checkpoints`,
 коинбейса в `validate_block`):
 
 ```
-reserve_share = floor(subsidy(height) * reserve_bps / 10000)   # 1000 bps = 10%
+reserve_share = floor(subsidy(height) * reserve_bps / 10000)   # 500 bps = 5% (default)
 miner_share   = subsidy(height) − reserve_share                # остаток (dust) — майнеру
 ```
 

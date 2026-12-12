@@ -19,7 +19,7 @@ pub struct Params {
     pub max_block_bytes: usize,
     /// Emission share diverted to the network RESERVE at/after
     /// `reserve_activation_height`, in basis points (10000 = 100%).
-    /// Default 1000 = 10%. Must be <= 10000; the reserve share is clamped
+    /// Default 500 = 5%. Must be <= 10000; the reserve share is clamped
     /// to the block subsidy regardless (so the miner side never underflows).
     pub reserve_bps: u16,
     /// Reserve payout lock: the transparent commit digest (BLAKE2b-256(vk))
@@ -48,7 +48,7 @@ pub const MAINNET: Params = Params {
     block_time_secs: 120,
     retarget_interval: 10,
     max_block_bytes: 1_048_576,
-    reserve_bps: 1000,
+    reserve_bps: 500,
     reserve_address: [0u8; 32], // placeholder — override before activation
     reserve_activation_height: u64::MAX, // dormant until operators flip it
 };
@@ -62,7 +62,7 @@ pub const TESTNET: Params = Params {
     block_time_secs: 120,
     retarget_interval: 10,
     max_block_bytes: 1_048_576,
-    reserve_bps: 1000,
+    reserve_bps: 500,
     reserve_address: [0u8; 32], // placeholder — override before activation
     reserve_activation_height: u64::MAX, // dormant until operators flip it
 };
@@ -156,6 +156,9 @@ mod tests {
     #[test]
     fn reserve_split_rounding_and_edges() {
         let base = Params {
+            // The matrix pins the MECHANISM at 10%: chain defaults are
+            // policy (see default_reserve_share_is_five_percent below).
+            reserve_bps: 1000,
             reserve_activation_height: 0,
             ..TESTNET
         };
@@ -188,6 +191,26 @@ mod tests {
         assert_eq!(reserve_share(&late, 9), 0, "pre-activation: old rule");
         assert_eq!(reserve_share(&late, 10), 1, "activation block splits");
         assert_eq!(reserve_share(&late, 11), 1);
+    }
+
+    /// Chain policy: both network constants divert 5% of the subsidy, and
+    /// the share lands on the miner side rounding-down (20 -> {19, 1}).
+    #[test]
+    fn default_reserve_share_is_five_percent() {
+        assert_eq!(MAINNET.reserve_bps, 500);
+        assert_eq!(TESTNET.reserve_bps, 500);
+        let p = Params {
+            reserve_activation_height: 0,
+            ..TESTNET
+        };
+        assert_eq!(reserve_share(&p, 1), 0, "5% of 10 = 0.5 -> dust to miner");
+        let twenty = Params {
+            subsidy: 20,
+            reserve_activation_height: 0,
+            ..TESTNET
+        };
+        assert_eq!(reserve_share(&twenty, 1), 1, "5% of 20 = 1");
+        assert_eq!(subsidy_at(&twenty, 1) - reserve_share(&twenty, 1), 19);
     }
 
     #[test]

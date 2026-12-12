@@ -69,6 +69,7 @@ fn reserve_activation_matrix() {
     let params = Params {
         reserve_address: vice_core::addr::commit_of_vk(&vice_core::addr::vk_bytes(&reserve_kp.vk)),
         reserve_activation_height: 1,
+        reserve_bps: 1000, // pins the mechanism at 10%; chain default is 5%
         ..TESTNET
     };
     let mut st = open("matrix", params);
@@ -133,6 +134,7 @@ fn activation_boundary_and_pre_activation_compat() {
     let params = Params {
         reserve_address: vice_core::addr::commit_of_vk(&vice_core::addr::vk_bytes(&reserve_kp.vk)),
         reserve_activation_height: 3,
+        reserve_bps: 1000, // pins the mechanism at 10%; chain default is 5%
         ..TESTNET
     };
     let mut st = open("boundary", params);
@@ -173,6 +175,7 @@ fn minejob_carries_reserve_and_fee_from_miner_only() {
     let params = Params {
         reserve_address: vice_core::addr::commit_of_vk(&vice_core::addr::vk_bytes(&reserve_kp.vk)),
         reserve_activation_height: 1,
+        reserve_bps: 1000, // pins the mechanism at 10%; chain default is 5%
         ..TESTNET
     };
     let mut st = open("minejob", params);
@@ -234,6 +237,7 @@ fn params_info_endpoint() {
     let params = Params {
         reserve_address: reserve_digest,
         reserve_activation_height: 1,
+        reserve_bps: 1000, // pins the mechanism at 10%; chain default is 5%
         ..TESTNET
     };
     let mut st = open("paramsinfo", params);
