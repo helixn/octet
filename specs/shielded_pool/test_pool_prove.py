@@ -1,11 +1,25 @@
 """Wallet adapter contract for file-output and stdout-output local provers."""
 import base64
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from app.vicecity import pool_prove
+# test_note_delivery.py (imported earlier by pytest) prepends app/vicecity to
+# sys.path for its flat imports; that directory contains app.py, which would
+# shadow the `app` package here ("'app' is not a package"). Re-pin the repo
+# root in front of the flat-import directory before importing the package.
+_ROOT = Path(__file__).resolve().parents[2]
+_APP = str(_ROOT / "app" / "vicecity")
+while str(_ROOT) in sys.path:
+    sys.path.remove(str(_ROOT))
+sys.path.insert(0, str(_ROOT))
+if _APP in sys.path and sys.path.index(_APP) < sys.path.index(str(_ROOT)):
+    sys.path.remove(_APP)
+    sys.path.insert(1, _APP)
+
+from app.vicecity import pool_prove  # noqa: E402
 
 
 @pytest.mark.parametrize("native", [True, False], ids=["vc-payment-proof", "vc-pool-prove"])
